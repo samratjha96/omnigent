@@ -527,6 +527,8 @@ class MacChromeWatch {
       if (waitingForDebugger) await this.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
       await this.send("Network.enable", {}, sessionId);
     } catch (error) {
+      // One that went (its detach came first) has nothing left to hold.
+      if (!this.children.has(sessionId)) return;
       this.unguarded.add(sessionId);
       this.log(`Mac Chrome couldn't guard a ${type ?? "child"} of an agent tab: ${error.message}`);
     }

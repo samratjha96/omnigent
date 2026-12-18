@@ -233,6 +233,20 @@ describe("macChromeWatch — child frames and workers", () => {
     await Promise.all([assert.rejects(enable, /timed out/i), assert.rejects(run, /timed out/i)]);
   });
 
+  it("doesn't count a child that went before its guard was set as one it couldn't hold", async () => {
+    const { browser, targetId, watch } = await setup();
+    for (const type of ["iframe", "service_worker", "worker"]) {
+      // Gone before Chrome answers the first guard command, which then fails.
+      browser.attachChild(targetId, `GONE-${type}`, type);
+      browser.detachChild(targetId, `GONE-${type}`);
+      // oxlint-disable-next-line no-await-in-loop -- one child at a time
+      await tick();
+      // oxlint-disable-next-line no-await-in-loop -- one child at a time
+      await tick();
+    }
+    assert.equal(watch.documentError(), null);
+  });
+
   it("fails closed when a child's own auto-attach can't be set, until that child goes", async () => {
     const { browser, targetId, watch } = await setup();
     browser.failChildCommand = "Target.setAutoAttach";

@@ -473,9 +473,15 @@ describe(
 
     it("keeps the app's worker from the Mac's localhost: held since the connection opened", async () => {
       await inAgentTab(`ask("http://127.0.0.1:${rc.port}/sw-running-fetch"); true`);
-      await sleep(2500);
+      let text = "";
+      const deadline = Date.now() + 8000;
+      while (!/SW SAID/.test(text) && Date.now() < deadline) {
+        // oxlint-disable-next-line no-await-in-loop -- waits for the worker's answer
+        await sleep(200);
+        // oxlint-disable-next-line no-await-in-loop -- waits for the worker's answer
+        text = (await inAgentTab("document.body.innerText")).result.value;
+      }
       assert.deepEqual(hits, []);
-      const text = (await inAgentTab("document.body.innerText")).result.value;
       assert.match(text, /SW SAID: ERR/, "its fetch was refused");
     });
   },
