@@ -84,28 +84,103 @@ async function answerPausedRequest(send, { requestId, request }, verdictFor) {
 }
 
 /**
- * Hold a service or shared worker Chrome attached at browser level to the policy for its
- * whole life, whichever tab started it: its requests wait for the policy, and it runs only
- * once they do. One whose hold can't be set stays paused, so it never runs.
+ * Whether what came in `response` may reach the agent, by where Chrome connected for it:
+ * as the runner's _judge_response does. Through a proxy, the proxy's own address is allowed.
  */
-async function guardBrowserWorker(connection, { sessionId, targetInfo = {} }, options = {}) {
-  const { resolveHost, log = () => {} } = options;
+async function responseVerdict(response, { hop = false, resolveProxy, resolveHost } = {}) {
+  const url = String(response?.url ?? "");
+  const ip = response?.remoteIPAddress || null;
+  // With the cache and service workers bypassed, only Chrome's own redirects (an HSTS
+  // upgrade) come without a connection; they carry nothing from the network.
+  let verdict;
+  if (ip) verdict = isAgentConnectionAllowed(url, ip);
+  else if (hop && isInternalRedirect(response)) verdict = isAgentNavigationAllowed(url);
+  else verdict = { ok: false, error: UNCONNECTED_ERROR };
+  if (!verdict.ok && ip && resolveProxy) {
+    try {
+      if (await isProxyAddress(ip, await resolveProxy(url), resolveHost)) verdict = { ok: true };
+    } catch {
+      /* unknown: stays refused */
+    }
+  }
+  return verdict;
+}
+
+/**
+ * Hold a service or shared worker Chrome attached at browser level to the policy for its
+ * whole life, whichever tab started it, as a tab's watch holds the tab: its requests wait
+ * for the policy, and its responses are judged by where Chrome connected for them. A new
+ * worker runs only once its requests are held; one that can't be held stays paused.
+ * Chrome doesn't hold the requests of a worker already running when the agent started, so
+ * that one is closed (a page that needs it starts a new one, held from the start). A
+ * refusal is `onRefused`, which withholds the worker's origin from the agent, and closes
+ * the worker. Responses before its `Network.enable` reply go unjudged, as for a tab's
+ * child worker: a paused worker answers it only once running.
+ */
+async function guardBrowserWorker(
+  connection,
+  { sessionId, targetInfo = {}, waitingForDebugger = false },
+  { resolveHost, resolveProxy, onRefused = () => {}, log = () => {} } = {},
+) {
   const send = (method, params) => connection.send(method, params, { sessionId });
+  const kind = targetInfo.type ?? "worker";
+  let refused = false;
+  const refuse = (error) => {
+    if (refused) return;
+    refused = true;
+    log(`Mac Chrome refused a ${kind}: ${error}`);
+    try {
+      onRefused(`a ${kind} this page uses ${error}`);
+    } catch {
+      /* a listener's own bug */
+    }
+    if (targetInfo.targetId) {
+      connection.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
+    }
+  };
+  const judge = async (response, hop) => {
+    if (!/^https?:\/\//i.test(String(response?.url ?? ""))) return;
+    const verdict = await responseVerdict(response, { hop, resolveProxy, resolveHost });
+    if (!verdict.ok) refuse(`got something the agent may not see: ${verdict.error}`);
+  };
   const onEvent = (method, params, eventSession) => {
     if (method === "Target.detachedFromTarget" && params.sessionId === sessionId) {
       connection.removeListener("event", onEvent);
-    } else if (method === "Fetch.requestPaused" && eventSession === sessionId) {
+      return;
+    }
+    if (eventSession !== sessionId) return;
+    if (method === "Fetch.requestPaused") {
       void answerPausedRequest(send, params, (url) => requestVerdict(url, resolveHost));
+    } else if (method === "Network.responseReceived") {
+      void judge(params.response, false);
+    } else if (method === "Network.requestWillBeSent" && params.redirectResponse) {
+      void judge(params.redirectResponse, true);
+    } else if (method === "Network.webSocketCreated") {
+      void requestVerdict(params.url, resolveHost).then((verdict) => {
+        if (!verdict.ok) refuse(`opened a WebSocket the agent may not: ${verdict.error}`);
+      });
     }
   };
+  if (!waitingForDebugger) {
+    refuse("was running before the agent's network policy could hold its requests");
+    return;
+  }
   connection.on("event", onEvent);
   try {
     await send("Fetch.enable", FETCH_PATTERNS);
-    await send("Runtime.runIfWaitingForDebugger");
   } catch (error) {
-    log(
-      `Mac Chrome left a ${targetInfo.type ?? "worker"} paused it couldn't hold: ${error.message}`,
+    log(`Mac Chrome left a ${kind} paused it couldn't hold: ${error.message}`);
+    return;
+  }
+  try {
+    await send("Runtime.runIfWaitingForDebugger");
+    await send("Network.enable");
+    // Fetched afresh where Chrome allows it, so its responses say where they came from.
+    await send("Network.setCacheDisabled", NETWORK_PARAMS["Network.setCacheDisabled"]).catch(
+      () => {},
     );
+  } catch (error) {
+    refuse(`couldn't be watched (${error.message})`);
   }
 }
 
@@ -334,23 +409,16 @@ class MacChromeWatch {
     if (!/^https?:\/\//i.test(url)) return;
     const mainDocument = own && type === "Document" && frameId === this.mainFrameId;
     const ip = response.remoteIPAddress || null;
-    // With the cache and service workers bypassed, only Chrome's own redirects (an HSTS
-    // upgrade) come without a connection; they carry nothing from the network.
+    this.checking += 1;
     let verdict;
-    if (ip) verdict = isAgentConnectionAllowed(url, ip);
-    else if (hop && isInternalRedirect(response)) verdict = isAgentNavigationAllowed(url);
-    else verdict = { ok: false, error: UNCONNECTED_ERROR };
-    if (!verdict.ok && ip && this.resolveProxy) {
-      // Through a proxy the connected address is the proxy's; that one is allowed.
-      this.checking += 1;
-      try {
-        const proxied = await isProxyAddress(ip, await this.resolveProxy(url), this.resolveHost);
-        if (proxied) verdict = { ok: true };
-      } catch {
-        /* unknown: stays refused */
-      } finally {
-        this.checking -= 1;
-      }
+    try {
+      verdict = await responseVerdict(response, {
+        hop,
+        resolveProxy: this.resolveProxy,
+        resolveHost: this.resolveHost,
+      });
+    } finally {
+      this.checking -= 1;
     }
     const document = mainDocument ? loaderId : this.currentLoaderId;
     if (mainDocument) {

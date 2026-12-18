@@ -22,6 +22,11 @@ const SERVER = "https://omnigent.example.com";
 // A public-looking site, served by a local forward proxy as the Mac's proxy would.
 const BENIGN = "benign.example.com";
 const BENIGN_ADDRESS = "93.184.215.14";
+// A name the Mac resolves to a public address, but whose connection lands on a private one:
+// through the test proxy, which the Mac's proxy settings don't name for it, as a rebind would.
+const REBOUND = "rebound.example.com";
+// Chrome's own Local Network Access checks, off: the guard must hold without them.
+const LNA_OFF = "--disable-features=LocalNetworkAccessChecks";
 
 const sleep = (ms) =>
   new Promise((resolve) => {
@@ -42,110 +47,126 @@ function jpegSize(base64) {
   return null;
 }
 
+/**
+ * A real Chrome for these tests, with a local "victim" on 127.0.0.1 and a forward proxy
+ * serving the public-looking BENIGN site; `chromeArgs` go on Chrome's command line.
+ * Registers its own before/after hooks in the calling describe.
+ */
+function realChrome({ chromeArgs = [] } = {}) {
+  const rc = { hits: [], proxied: [], benignPages: new Map(), port: 0 };
+  const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-real-"));
+  let victim;
+  let proxy;
+  let invoke;
+  let nextAction = 1;
+
+  before(async () => {
+    victim = http.createServer((request, response) => {
+      rc.hits.push(`${request.method} ${request.url}`);
+      response.setHeader("access-control-allow-origin", "*");
+      response.end("LOCALHOST-SECRET");
+    });
+    await new Promise((resolve) => {
+      victim.listen(0, "127.0.0.1", resolve);
+    });
+    rc.port = victim.address().port;
+    proxy = http.createServer((request, response) => {
+      const url = new URL(request.url);
+      rc.proxied.push(url.pathname);
+      const page = rc.benignPages.get(url.pathname);
+      response.setHeader("content-type", page?.type ?? "text/html");
+      response.setHeader("access-control-allow-origin", "*");
+      response.end(page?.body ?? "<title>benign</title><p>benign</p>");
+    });
+    await new Promise((resolve) => {
+      proxy.listen(0, "127.0.0.1", resolve);
+    });
+    const proxyPort = proxy.address().port;
+    const extraArgs = [
+      `--proxy-server=http://127.0.0.1:${proxyPort}`,
+      `--unsafely-treat-insecure-origin-as-secure=http://${BENIGN}`,
+      ...chromeArgs,
+    ];
+    rc.host = createMacChromeHost({
+      userDataPath,
+      isServerSender: () => true,
+      showConsentDialog: async () => true,
+      ownerOptions: {
+        launcher: (options) =>
+          launchPipeChrome({ ...options, args: [...extraArgs, ...options.args] }),
+      },
+    });
+    const handlers = new Map();
+    registerMacChromeAgentIpc(rc.host, {
+      ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
+      BrowserWindow: { fromWebContents: () => null },
+      log: process.env.MAC_CHROME_TEST_LOG
+        ? (line) => console.error(`[mac-chrome] ${line}`)
+        : undefined,
+      resolveHost: async (hostname) =>
+        hostname === BENIGN || hostname === REBOUND ? [BENIGN_ADDRESS] : [],
+      resolveProxy: async (url) =>
+        new URL(url).hostname === BENIGN ? `PROXY 127.0.0.1:${proxyPort}` : "DIRECT",
+    });
+    const mainFrame = { url: `${SERVER}/c/s1` };
+    const event = { sender: { getURL: () => mainFrame.url, mainFrame }, senderFrame: mainFrame };
+    invoke = (channel, args) => handlers.get(channel)(event, args);
+    for (const sessionId of ["s1", "s2"]) {
+      // oxlint-disable-next-line no-await-in-loop -- one dialog at a time
+      await invoke("omnigent:mac-chrome:consent", { sessionId, op: "ask" });
+    }
+  });
+
+  after(async () => {
+    await rc.host.quitAll();
+    victim.close();
+    proxy.close();
+    fs.rmSync(userDataPath, { recursive: true, force: true });
+  });
+
+  rc.agent = (op, extra = {}, sessionId = "s1") =>
+    invoke("omnigent:mac-chrome:agent", {
+      sessionId,
+      op,
+      actionId: `baction_real_${nextAction++}`,
+      claimToken: "tok",
+      deadlineAt: Date.now() + 20000,
+      ...extra,
+    });
+
+  /** Run script in the session's agent tab, as the page itself would. */
+  rc.inAgentTab = async (expression, sessionId = "s1") => {
+    const { connection, tabs } = await rc.host.tabsFor(rc.host.ownerForServer(SERVER));
+    const page = await connection.attachToTarget(await tabs.agentTab(sessionId));
+    try {
+      return await page.sendCommand("Runtime.evaluate", {
+        expression,
+        awaitPromise: true,
+        returnByValue: true,
+        userGesture: true,
+      });
+    } finally {
+      await page.detach();
+    }
+  };
+  return rc;
+}
+
 describe(
   "macChrome agent — real Google Chrome",
   { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
   () => {
-    const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-real-"));
-    const hits = [];
-    let victim;
-    let port;
-    let proxy;
-    let proxyPort;
-    const proxied = [];
-    const benignPages = new Map();
-    let host;
-    let invoke;
-    let nextAction = 1;
-
-    before(async () => {
-      victim = http.createServer((request, response) => {
-        hits.push(`${request.method} ${request.url}`);
-        response.end("victim");
-      });
-      await new Promise((resolve) => {
-        victim.listen(0, "127.0.0.1", resolve);
-      });
-      port = victim.address().port;
-      proxy = http.createServer((request, response) => {
-        const url = new URL(request.url);
-        proxied.push(url.pathname);
-        const page = benignPages.get(url.pathname);
-        response.setHeader("content-type", page?.type ?? "text/html");
-        response.end(page?.body ?? "<title>benign</title><p>benign</p>");
-      });
-      await new Promise((resolve) => {
-        proxy.listen(0, "127.0.0.1", resolve);
-      });
-      proxyPort = proxy.address().port;
-      const extraArgs = [
-        `--proxy-server=http://127.0.0.1:${proxyPort}`,
-        `--unsafely-treat-insecure-origin-as-secure=http://${BENIGN}`,
-      ];
-      host = createMacChromeHost({
-        userDataPath,
-        isServerSender: () => true,
-        showConsentDialog: async () => true,
-        ownerOptions: {
-          launcher: (options) =>
-            launchPipeChrome({ ...options, args: [...extraArgs, ...options.args] }),
-        },
-      });
-      const handlers = new Map();
-      registerMacChromeAgentIpc(host, {
-        ipcMain: { handle: (channel, handler) => handlers.set(channel, handler) },
-        BrowserWindow: { fromWebContents: () => null },
-        resolveHost: async (hostname) => (hostname === BENIGN ? [BENIGN_ADDRESS] : []),
-        resolveProxy: async (url) =>
-          new URL(url).hostname === BENIGN ? `PROXY 127.0.0.1:${proxyPort}` : "DIRECT",
-      });
-      const mainFrame = { url: `${SERVER}/c/s1` };
-      const event = { sender: { getURL: () => mainFrame.url, mainFrame }, senderFrame: mainFrame };
-      invoke = (channel, args) => handlers.get(channel)(event, args);
-      await invoke("omnigent:mac-chrome:consent", { sessionId: "s1", op: "ask" });
-    });
-
-    after(async () => {
-      await host.quitAll();
-      victim.close();
-      proxy.close();
-      fs.rmSync(userDataPath, { recursive: true, force: true });
-    });
-
-    const agent = (op, extra = {}) =>
-      invoke("omnigent:mac-chrome:agent", {
-        sessionId: "s1",
-        op,
-        actionId: `baction_real_${nextAction++}`,
-        claimToken: "tok",
-        deadlineAt: Date.now() + 20000,
-        ...extra,
-      });
-
-    /** Run script in the agent's tab, as the page itself would. */
-    async function inAgentTab(expression) {
-      const { connection, tabs } = await host.tabsFor(host.ownerForServer(SERVER), SERVER);
-      const page = await connection.attachToTarget(await tabs.agentTab("s1"));
-      try {
-        return await page.sendCommand("Runtime.evaluate", {
-          expression,
-          awaitPromise: true,
-          returnByValue: true,
-          userGesture: true,
-        });
-      } finally {
-        await page.detach();
-      }
-    }
+    const rc = realChrome();
+    const { hits, proxied, benignPages, agent, inAgentTab } = rc;
 
     it("keeps pop-ups an agent tab opens away from the Mac's localhost", async () => {
       assert.deepEqual(await agent("navigate", { url: "about:blank" }), { ok: true });
-      await inAgentTab(`document.body.innerHTML = '<a id="link" target="_blank" href="http://127.0.0.1:${port}/link-blank">link</a>' +
-        '<form id="form" method="POST" target="_blank" action="http://127.0.0.1:${port}/form-post"></form>'; true`);
+      await inAgentTab(`document.body.innerHTML = '<a id="link" target="_blank" href="http://127.0.0.1:${rc.port}/link-blank">link</a>' +
+        '<form id="form" method="POST" target="_blank" action="http://127.0.0.1:${rc.port}/form-post"></form>'; true`);
       const click = await agent("perform", { action: "click", params: { selector: "#link" } });
       assert.equal(click.ok, true, JSON.stringify(click));
       await inAgentTab(
-        `window.open("http://127.0.0.1:${port}/popup-open"); document.getElementById("form").submit(); true`,
+        `window.open("http://127.0.0.1:${rc.port}/popup-open"); document.getElementById("form").submit(); true`,
       );
       await sleep(2000);
       assert.deepEqual(hits, []);
@@ -153,7 +174,7 @@ describe(
 
     it("keeps a tab with a dedicated worker usable, and the worker's fetches held", async () => {
       await inAgentTab(`window.worker = new Worker(URL.createObjectURL(new Blob(
-        ["fetch('http://127.0.0.1:${port}/worker-fetch').catch(() => {})"], { type: "text/javascript" })));
+        ["fetch('http://127.0.0.1:${rc.port}/worker-fetch').catch(() => {})"], { type: "text/javascript" })));
         true`);
       await sleep(1000);
       const snapshot = await agent("perform", { action: "snapshot" });
@@ -193,8 +214,8 @@ describe(
       benignPages.set("/sw.js", {
         type: "text/javascript",
         body: `self.addEventListener("install", (event) => event.waitUntil(
-          fetch("http://127.0.0.1:${port}/sw-install").catch(() => {})));
-          fetch("http://127.0.0.1:${port}/sw-start").catch(() => {});`,
+          fetch("http://127.0.0.1:${rc.port}/sw-install").catch(() => {})));
+          fetch("http://127.0.0.1:${rc.port}/sw-start").catch(() => {});`,
       });
       assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/sw-page` }), { ok: true });
       await sleep(3000);
@@ -211,7 +232,7 @@ describe(
         type: "text/javascript",
         body: `self.addEventListener("install", (event) => event.waitUntil(
           new Promise((resolve) => setTimeout(resolve, 1500)).then(() =>
-            fetch("http://127.0.0.1:${port}/linger").catch(() => {}))));`,
+            fetch("http://127.0.0.1:${rc.port}/linger").catch(() => {}))));`,
       });
       assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/linger-page` }), {
         ok: true,
@@ -251,6 +272,77 @@ describe(
       // The long side is capped, so a tall window scales its width down too.
       const expectedWidth = css[0] * Math.min(1, 1568 / Math.max(css[0], css[1]));
       assert.ok(Math.abs(size.width - expectedWidth) <= 2, `${JSON.stringify(size)} vs ${css}`);
+    });
+  },
+);
+
+describe(
+  "macChrome agent — real Google Chrome, its Local Network Access checks off",
+  { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
+  () => {
+    const rc = realChrome({ chromeArgs: [LNA_OFF] });
+    const { hits, benignPages, agent, inAgentTab } = rc;
+    const sharedWorker = `onconnect = (event) => {
+      const port = event.ports[0];
+      port.onmessage = async (message) => {
+        let text;
+        try { text = await (await fetch(message.data)).text(); } catch (error) { text = "ERR " + error; }
+        port.postMessage(text);
+      };
+    };`;
+    const sharedClient = (script) => `<script>
+      window.worker = new SharedWorker("/${script}");
+      worker.port.onmessage = (message) => { document.body.append("WORKER SAID: " + message.data); };
+      worker.port.start();
+      window.ask = (url) => worker.port.postMessage(url);
+    </script>`;
+
+    it("closes a shared worker already running when the agent started, which Chrome can't hold", async () => {
+      benignPages.set("/running-shared.js", { type: "text/javascript", body: sharedWorker });
+      benignPages.set("/running-host", { body: sharedClient("running-shared.js") });
+      benignPages.set("/running-client", { body: sharedClient("running-shared.js") });
+      // The user's own tab starts the worker, before the agent's first action.
+      const { connection, tabs } = await rc.host.tabsFor(rc.host.ownerForServer(SERVER));
+      const { targetId } = await connection.send("Target.createTarget", { url: "about:blank" });
+      tabs.assign(targetId, "the-user");
+      const userPage = await connection.attachToTarget(targetId);
+      await userPage.sendCommand("Page.navigate", { url: `http://${BENIGN}/running-host` });
+      await sleep(1500);
+      await userPage.detach();
+
+      assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/running-client` }), {
+        ok: true,
+      });
+      await sleep(500);
+      await inAgentTab(`ask("http://127.0.0.1:${rc.port}/shared-running-fetch"); true`);
+      await sleep(2000);
+      assert.deepEqual(hits, []);
+      // The page's worker now is a new one, held from its start.
+      await inAgentTab(`window.worker = new SharedWorker("/running-shared.js");
+        worker.port.onmessage = (message) => { document.body.append("WORKER SAID: " + message.data); };
+        worker.port.start(); worker.port.postMessage("http://127.0.0.1:${rc.port}/shared-new-fetch"); true`);
+      await sleep(2000);
+      assert.deepEqual(hits, []);
+      const text = (await inAgentTab("document.body.innerText")).result.value;
+      assert.match(text, /WORKER SAID: ERR/, "the new worker's fetch was refused");
+    });
+
+    it("withholds a page whose shared worker got something from a non-public address", async () => {
+      benignPages.set("/new-shared.js", { type: "text/javascript", body: sharedWorker });
+      benignPages.set("/new-client", { body: sharedClient("new-shared.js") });
+      benignPages.set("/rebound-secret", { body: "REBOUND-SECRET" });
+      assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/new-client` }, "s2"), {
+        ok: true,
+      });
+      await sleep(500);
+      assert.equal((await agent("perform", { action: "snapshot" }, "s2")).ok, true, "before");
+      await inAgentTab(`ask("http://${REBOUND}/rebound-secret"); true`, "s2");
+      await sleep(2000);
+      const text = (await inAgentTab("document.body.innerText", "s2")).result.value;
+      assert.match(text, /REBOUND-SECRET/, "the worker relayed it to the page");
+      const snapshot = await agent("perform", { action: "snapshot" }, "s2");
+      assert.equal(snapshot.ok, false, JSON.stringify(snapshot));
+      assert.match(snapshot.error, /shared_worker this page uses/);
     });
   },
 );

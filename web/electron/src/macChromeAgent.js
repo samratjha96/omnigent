@@ -235,15 +235,25 @@ function createMacChromeAgent(
   // Every new page starts paused (browser-level auto-attach): a pop-up an agent tab opened is
   // guarded before its first request, so a click can't send it to the Mac's localhost.
   async function onPageAttached({ sessionId, targetInfo, waitingForDebugger }) {
-    // Only a new target is held paused. Chrome also announces every session attachToTarget
-    // makes (the agent's, the viewer's) here, and those must be left alone.
-    if (!waitingForDebugger) return;
     // A page's service or shared worker runs on after the tab leaves its scope or closes, so
-    // it is held here too, not only under the tab. An extension's is no page's.
+    // it is held here too, not only under the tab: a new one paused, and one already running
+    // when the agent started too. An extension's is no page's.
     if (WORKER_TYPES.has(targetInfo?.type) && !/^chrome-extension:/i.test(targetInfo.url ?? "")) {
-      await guardBrowserWorker(connection, { sessionId, targetInfo }, { resolveHost, log });
+      await guardBrowserWorker(
+        connection,
+        { sessionId, targetInfo, waitingForDebugger },
+        {
+          resolveHost,
+          resolveProxy,
+          log,
+          onRefused: (error) => refuseWorkerOrigin(sessionId, targetInfo.url, error),
+        },
+      );
       return;
     }
+    // Otherwise only a new target is held paused. Chrome also announces every session
+    // attachToTarget makes (the agent's, the viewer's) here, and those must be left alone.
+    if (!waitingForDebugger) return;
     if (targetInfo?.type !== "page" || !(await isAgentOpener(targetInfo.openerId))) {
       await connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId }).catch(() => {});
       await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
@@ -262,8 +272,43 @@ function createMacChromeAgent(
     }
   }
 
+  // Workers that got something the agent may not see, by session: while one lives, its
+  // origin's documents are withheld from the agent, as are those it may already have fed.
+  const refusedWorkers = new Map();
+
+  function originOf(url) {
+    try {
+      return new URL(url).origin;
+    } catch {
+      return null;
+    }
+  }
+
+  function refuseWorkerOrigin(sessionId, workerUrl, error) {
+    const origin = originOf(workerUrl);
+    if (!origin) return;
+    refusedWorkers.set(sessionId, { origin, error });
+    void Promise.allSettled([...open.values()]).then((tabsNow) => {
+      for (const settled of tabsNow) {
+        const tab = settled.status === "fulfilled" ? settled.value : null;
+        if (tab && originOf(tab.contents.getURL()) === origin) tab.watch.taint(null, error);
+      }
+    });
+  }
+
+  /** Why the agent may not see the tab's page now, or null. */
+  function pageRefusal(tab) {
+    const origin = originOf(tab.contents.getURL());
+    for (const worker of refusedWorkers.values()) {
+      if (worker.origin === origin) return worker.error;
+    }
+    return tab.watch.documentError();
+  }
+
   connection.on("event", (method, params, sessionId) => {
-    if (!sessionId && method === "Target.attachedToTarget") void onPageAttached(params);
+    if (sessionId) return;
+    if (method === "Target.attachedToTarget") void onPageAttached(params);
+    else if (method === "Target.detachedFromTarget") refusedWorkers.delete(params.sessionId);
   });
   // Pop-ups are held only once this is on, so no tab is used before it, and a failure is retried.
   let autoAttaching = null;
@@ -435,7 +480,7 @@ function createMacChromeAgent(
     ),
     screenshot: timed(async (sessionId, { deadlineAt }) => {
       const tab = await agentTab(sessionId);
-      const refused = tab.watch.documentError();
+      const refused = pageRefusal(tab);
       if (refused) return { ok: false, error: refused };
       return screenshot(tab, deadlineAt);
     }),
@@ -443,7 +488,7 @@ function createMacChromeAgent(
       const tab = await agentTab(sessionId);
       // A history move loads another document, whose provenance the watch records as it loads.
       if (!HISTORY_ACTIONS.has(action)) {
-        const refused = tab.watch.documentError();
+        const refused = pageRefusal(tab);
         if (refused) return { ok: false, error: refused };
       }
       live(deadlineAt);

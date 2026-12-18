@@ -383,7 +383,16 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       // oxlint-disable-next-line no-await-in-loop -- one worker at a time
       await tick();
       const methods = browser.commands(sid).map((m) => m.method);
-      assert.deepEqual(methods, ["Fetch.enable", "Runtime.runIfWaitingForDebugger"], type);
+      assert.deepEqual(
+        methods,
+        [
+          "Fetch.enable",
+          "Runtime.runIfWaitingForDebugger",
+          "Network.enable",
+          "Network.setCacheDisabled",
+        ],
+        type,
+      );
       for (const [url, expected] of [
         ["http://127.0.0.1:9/", "Fetch.failRequest"],
         ["https://public.example/data", "Fetch.continueRequest"],
@@ -393,6 +402,97 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
         assert.equal(decision.method, expected, `${type} ${url}`);
       }
     }
+  });
+
+  /** A page's worker Chrome announces at browser level: paused if new, else already running. */
+  function announceWorker(
+    browser,
+    sid,
+    { type = "service_worker", url = "https://public.example/sw.js", running = false } = {},
+  ) {
+    browser.sessions.set(sid, {
+      targetId: `${sid}-T`,
+      child: true,
+      type,
+      resumed: running,
+      stalled: false,
+      waiting: [],
+    });
+    browser.emit({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: sid,
+        targetInfo: { targetId: `${sid}-T`, type, url },
+        waitingForDebugger: !running,
+      },
+    });
+  }
+
+  it("closes a worker already running when the agent started, and withholds its origin", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await allow("s2");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    await agent("s2", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    // Chrome doesn't hold a running worker's requests, so nothing is enabled on it.
+    announceWorker(browser, "RUNNING", { type: "shared_worker", running: true });
+    await tick();
+    await tick();
+    assert.deepEqual(browser.commands("RUNNING"), []);
+    assert.ok(
+      browser.sent.some(
+        (m) => m.method === "Target.closeTarget" && m.params.targetId === "RUNNING-T",
+      ),
+    );
+    const refused = await agent("s1", "perform", { action: "snapshot" });
+    assert.match(refused.error, /was running before the agent's network policy/);
+    assert.equal((await agent("s2", "perform", { action: "snapshot" })).ok, true, "another origin");
+  });
+
+  it("withholds the agent's pages of a worker's origin once it gets what the agent may not see", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await allow("s2");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    await agent("s2", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    announceWorker(browser, "SHARED", { type: "shared_worker" });
+    await tick();
+    await tick();
+    // The worker's fetch connected to a private address (a DNS answer that changed after the check).
+    browser.emit({
+      method: "Network.responseReceived",
+      params: {
+        type: "Fetch",
+        response: { url: "https://public.example/data", remoteIPAddress: "10.0.0.5" },
+      },
+      sessionId: "SHARED",
+    });
+    await tick();
+    await tick();
+    const refused = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /shared_worker this page uses got something/);
+    assert.ok(
+      browser.sent.some(
+        (m) => m.method === "Target.closeTarget" && m.params.targetId === "SHARED-T",
+      ),
+      "the worker is closed",
+    );
+    assert.equal(
+      (await agent("s2", "perform", { action: "snapshot" })).ok,
+      true,
+      "another origin's page",
+    );
+    // Gone, it feeds no new document; the page it may have fed stays withheld until it reloads.
+    browser.emit({ method: "Target.detachedFromTarget", params: { sessionId: "SHARED" } });
+    await tick();
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, false);
+    assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/again" }), {
+      ok: true,
+    });
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, true);
   });
 
   it("leaves a worker paused, never running, when its hold can't be set", async () => {

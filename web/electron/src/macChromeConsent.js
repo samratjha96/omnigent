@@ -110,7 +110,10 @@ function createMacChromeConsent({
       const generation = generations.get(key) ?? 0;
       const before = dialogs.get(server) ?? Promise.resolve();
       pending = (async () => {
-        await orAfter(before.catch(() => {}), askTimeoutMs);
+        await orAfter(
+          before.catch(() => {}),
+          askTimeoutMs,
+        );
         const allowed = await showDialog({ window, server, sessionId, sessionTitle });
         // A revoke while the dialog was open is the newer answer.
         if ((generations.get(key) ?? 0) !== generation) return get(server, sessionId) === true;
