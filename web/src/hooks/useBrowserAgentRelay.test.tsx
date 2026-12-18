@@ -1231,15 +1231,61 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
       .mockResolvedValueOnce(WON)
       .mockResolvedValue(jsonResponse({ resolved: true }));
     await runAction(macEvent("snapshot", {}, DEVICE));
-    const askOrder = macChrome.consent.mock.invocationCallOrder[0];
+    const ask = macChrome.consent.mock.calls.findIndex((c) => c[1] === "ask");
+    const askOrder = macChrome.consent.mock.invocationCallOrder[ask];
     const claimOrder = authenticatedFetch.mock.invocationCallOrder[0];
     expect(claimOrder).toBeLessThan(askOrder);
     expect(macChrome.consent).toHaveBeenCalledWith(CONV, "ask");
     expect(postedResult().result).toEqual({ ok: true, data: { title: "T" } });
   });
 
-  it("runs the action in the embedded browser when the user declines, with the same claim", async () => {
+  it("declines an action the user already said no to, so the embedded claim wins at once", async () => {
     const { bridge, macChrome } = installMacChrome(false);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, declined: true }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: string[] = [];
+    const unsubscribe = onEmbeddedFallback((_session, action) => fallbacks.push(action));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    unsubscribe();
+    expect(claimBodies()).toEqual([
+      JSON.stringify({ executor: "mac_chrome", device_id: DEVICE, decline: true }),
+      null,
+    ]);
+    expect(macChrome.consent).not.toHaveBeenCalledWith(CONV, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult().claim_token).toBe("tok_embedded");
+    expect(fallbacks).toEqual(["navigate"]);
+  });
+
+  it("declines where Chrome can't run, without asking", async () => {
+    const { macChrome } = installMacChrome(
+      null,
+      { ok: true },
+      {
+        available: vi.fn().mockResolvedValue({ ok: false, reason: "chrome_not_installed" }),
+      },
+    );
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, declined: true }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(JSON.parse(claimBodies()[0] as string)).toMatchObject({ decline: true });
+    expect(macChrome.consent).not.toHaveBeenCalledWith(CONV, "ask");
+    expect(postedResult().claim_token).toBe("tok_embedded");
+  });
+
+  it("runs the action in the embedded browser when the user declines, with the same claim", async () => {
+    const { bridge, macChrome } = installMacChrome(
+      null,
+      { ok: true },
+      {
+        consent: vi.fn(async (_session: string, op: string) => (op === "get" ? null : false)),
+      },
+    );
     authenticatedFetch
       .mockResolvedValueOnce(WON)
       .mockResolvedValue(jsonResponse({ resolved: true }));

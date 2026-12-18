@@ -369,6 +369,32 @@ async function claimAction(
   }
 }
 
+/**
+ * Tell the server this device won't run an action bound to it (the user said no, or
+ * Chrome can't run here), so its head start for the Mac claim ends and an embedded
+ * claim wins at once. Best-effort: without it the embedded claim waits out the head start.
+ */
+async function declineMacChromeClaim(
+  conversationId: string,
+  actionId: string,
+  deviceId: string,
+): Promise<void> {
+  try {
+    await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(conversationId)}/browser/action_claim/${encodeURIComponent(actionId)}`,
+      {
+        method: "POST",
+        // The head start ends on its own moments later; a retry would arrive after it.
+        retryRateLimited: false,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ executor: "mac_chrome", device_id: deviceId, decline: true }),
+      },
+    );
+  } catch (e) {
+    console.warn("[browser-relay] decline failed", e);
+  }
+}
+
 /** POST the action result WITH the claim token so the server can resolve the
  *  parked Future (and reject any tokenless / mismatched attempt). Best-effort:
  *  a network blip here surfaces to the agent as the server's action timeout. */
@@ -528,7 +554,18 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       // The session's bound desktop runs it on the Mac's Chrome, once the user allows that.
       const mac = evt.macChromeEligible ? macChromeBridge() : null;
       const deviceId = mac ? await macChromeDeviceId().catch(() => null) : null;
-      if (mac && deviceId && evt.boundDevice === deviceId) {
+      const boundHere = mac !== null && deviceId !== null && evt.boundDevice === deviceId;
+      // Already known not to run here (a saved "Don't Allow", no Chrome): decline, run embedded.
+      let declined = false;
+      if (mac && deviceId && boundHere) {
+        const saved = await mac.consent(sourceConversationId, "get").catch(() => null);
+        if (saved === false) rememberMacChromeConsent(sourceConversationId, false);
+        declined =
+          saved === false ||
+          (mac.available !== undefined && !(await mac.available().catch(() => ({ ok: false }))).ok);
+        if (declined) await declineMacChromeClaim(sourceConversationId, evt.actionId, deviceId);
+      }
+      if (mac && deviceId && boundHere && !declined) {
         const macToken = await claimAction(sourceConversationId, evt.actionId, {
           executor: "mac_chrome",
           device_id: deviceId,
@@ -587,10 +624,8 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
       const claimToken = await claimAction(sourceConversationId, evt.actionId);
       if (!claimToken) return;
-      // A Mac claim the server refused (the binding changed, say) runs embedded after all.
-      if (mac && deviceId && evt.boundDevice === deviceId) {
-        noteEmbeddedFallback(sourceConversationId, evt.action);
-      }
+      // Bound here but run embedded (declined, or the server refused the Mac claim).
+      if (boundHere) noteEmbeddedFallback(sourceConversationId, evt.action);
       await runEmbedded(claimToken);
       // A session no desktop runs yet: offer this one, for its later actions.
       if (mac && deviceId && evt.boundDevice == null)
