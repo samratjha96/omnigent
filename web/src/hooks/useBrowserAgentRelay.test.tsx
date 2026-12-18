@@ -1165,3 +1165,201 @@ describe("fetchSessionHostId — concurrent walks", () => {
     expect(getSessionSlim).toHaveBeenCalledTimes(3);
   });
 });
+
+describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
+  const DEVICE = "mac-11111111-2222-3333-4444-555555555555";
+
+  function installMacChrome(
+    consent: boolean | null,
+    agentResult: Record<string, unknown> = { ok: true },
+  ) {
+    const macChrome = {
+      version: 1,
+      deviceId: vi.fn().mockResolvedValue(DEVICE),
+      consent: vi.fn(async (_session: string, op: string) => {
+        if (op === "get") return consent;
+        if (op === "ask") return consent ?? true;
+        return true;
+      }),
+      agent: vi.fn().mockResolvedValue(agentResult),
+    };
+    const bridge = installBridge({ macChrome });
+    return { bridge, macChrome };
+  }
+
+  const macEvent = (
+    action: string,
+    args: Record<string, unknown>,
+    boundDevice: string | null,
+    actionId = "baction_mac",
+  ): BrowserActionRequestEvent => ({
+    ...actionEvent(action, args, actionId),
+    macChromeEligible: true,
+    boundDevice,
+  });
+
+  const claimBodies = () =>
+    authenticatedFetch.mock.calls
+      .filter((c) => String(c[0]).includes("/browser/action_claim/"))
+      .map((c) => (c[1] as { body?: string }).body ?? null);
+
+  it("claims for this device and runs the action on the Mac's Chrome once allowed", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(claimBodies()).toEqual([JSON.stringify({ executor: "mac_chrome", device_id: DEVICE })]);
+    expect(macChrome.agent).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: CONV, op: "navigate", url: "https://example.com" }),
+    );
+    expect(bridge.browserOpenOrNavigate).not.toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: { ok: true, data: { final_url: "https://example.com" } },
+      claim_token: "tok_1",
+    });
+  });
+
+  it("asks for consent only once it holds the action", async () => {
+    const { macChrome } = installMacChrome(null, { ok: true, result: '{"title":"T"}' });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("snapshot", {}, DEVICE));
+    const askOrder = macChrome.consent.mock.invocationCallOrder[0];
+    const claimOrder = authenticatedFetch.mock.invocationCallOrder[0];
+    expect(claimOrder).toBeLessThan(askOrder);
+    expect(macChrome.consent).toHaveBeenCalledWith(CONV, "ask");
+    expect(postedResult().result).toEqual({ ok: true, data: { title: "T" } });
+  });
+
+  it("runs the action in the embedded browser when the user declines, with the same claim", async () => {
+    const { bridge, macChrome } = installMacChrome(false);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(claimBodies()).toHaveLength(1);
+    expect(postedResult().claim_token).toBe("tok_1");
+  });
+
+  it("falls back to an embedded claim when the server refuses the Mac Chrome claim", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, refused: "binding_changed" }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(claimBodies()).toEqual([
+      JSON.stringify({ executor: "mac_chrome", device_id: DEVICE }),
+      null,
+    ]);
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult().claim_token).toBe("tok_embedded");
+  });
+
+  it("offers an unbound session's owner the Mac's Chrome for later actions, then binds it", async () => {
+    const session = "conv_offer_owner";
+    const { bridge, macChrome } = installMacChrome(null);
+    authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+      if (url.includes("/action_claim/")) return WON;
+      if (url.endsWith("/chrome_browser/desktop") && !init?.method)
+        return jsonResponse({ device_id: null });
+      return jsonResponse({ resolved: true });
+    });
+    await runAction(macEvent("navigate", { url: "https://example.com" }, null), {
+      source: session,
+    });
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    await vi.waitFor(() =>
+      expect(
+        authenticatedFetch.mock.calls.some(
+          (c) =>
+            String(c[0]).endsWith("/chrome_browser/desktop") &&
+            (c[1] as { method?: string })?.method === "PUT",
+        ),
+      ).toBe(true),
+    );
+    const put = authenticatedFetch.mock.calls.find(
+      (c) => (c[1] as { method?: string })?.method === "PUT",
+    );
+    if (!put) throw new Error("no binding PUT recorded");
+    expect(JSON.parse((put[1] as { body: string }).body)).toEqual({ device_id: DEVICE });
+    expect(macChrome.consent).toHaveBeenCalledWith(session, "ask");
+    expect(macChrome.agent).not.toHaveBeenCalled();
+  });
+
+  it("doesn't offer a session the user doesn't own, or one already bound elsewhere", async () => {
+    for (const [session, binding] of [
+      ["conv_offer_not_owner", jsonResponse({ detail: "forbidden" }, false)],
+      ["conv_offer_elsewhere", jsonResponse({ device_id: "mac-other" })],
+    ] as const) {
+      authenticatedFetch.mockReset();
+      const { macChrome } = installMacChrome(null);
+      authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.includes("/action_claim/")) return WON;
+        if (url.endsWith("/chrome_browser/desktop") && !init?.method) return binding;
+        return jsonResponse({ resolved: true });
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one session per case
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, `baction_${session}`),
+        {
+          source: session,
+        },
+      );
+      // oxlint-disable-next-line no-await-in-loop -- the offer runs after the result
+      await vi.waitFor(() =>
+        expect(authenticatedFetch.mock.calls.some((c) => String(c[0]).endsWith("/desktop"))).toBe(
+          true,
+        ),
+      );
+      expect(macChrome.consent).not.toHaveBeenCalledWith(session, "ask");
+      expect(
+        authenticatedFetch.mock.calls.some((c) => (c[1] as { method?: string })?.method === "PUT"),
+      ).toBe(false);
+    }
+  });
+
+  it("leaves an action the runner didn't mark eligible to the embedded browser", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction({
+      ...actionEvent("navigate", { url: "https://example.com" }),
+      boundDevice: DEVICE,
+    });
+    expect(claimBodies()).toEqual([null]);
+    expect(macChrome.consent).not.toHaveBeenCalled();
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+  });
+
+  it("passes browser_tabs and other actions' results through from the Mac's Chrome", async () => {
+    const { macChrome } = installMacChrome(true, {
+      ok: true,
+      data: {
+        tabs: [{ tab_id: "T1", url: "https://a.example/", title: "A", current: true }],
+        current_tab_id: "T1",
+      },
+    });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("tabs", { action: "list" }, DEVICE));
+    expect(macChrome.agent).toHaveBeenCalledWith(
+      expect.objectContaining({ op: "tabs", params: { action: "list" } }),
+    );
+    expect(postedResult().result).toEqual({
+      ok: true,
+      data: {
+        tabs: [{ tab_id: "T1", url: "https://a.example/", title: "A", current: true }],
+        current_tab_id: "T1",
+      },
+    });
+  });
+});

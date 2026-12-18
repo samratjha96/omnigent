@@ -96,6 +96,12 @@ const { registerBrowserTabsIpc } = require("./browserTabs");
 const { createBrowserViewBoundsController } = require("./browserViewBounds");
 const { routeFindShortcut, pageFindScript } = require("./findShortcut");
 const { goBack, goForward, registerBrowserIpc } = require("./browserIpc");
+const { createMacChromeHost } = require("./macChromeHost");
+const { macChromeConsentDialog } = require("./macChromeConsent");
+const { registerMacChromeAgentIpc } = require("./macChromeAgentIpc");
+
+// The desktop's own Chrome on the Mac, for agents of the user's sessions (macChromeHost.js).
+let macChromeHost = null;
 const { isBrowserViewFocused, sharedDesignTools } = require("./designTools");
 const {
   addTrustedRemoteHost,
@@ -6665,6 +6671,16 @@ function registerIpc() {
       (state.serverUrl && normalizeSavedServerUrl(state.serverUrl).replace(/\/+$/, "")) ||
       state.origin,
   });
+  if (process.platform === "darwin") {
+    const macChromeLog = (message) => console.log(`[omnigent] ${message}`);
+    macChromeHost = createMacChromeHost({
+      userDataPath: app.getPath("userData"),
+      showConsentDialog: macChromeConsentDialog(dialog),
+      isServerSender: isPinnedOriginSender,
+      log: macChromeLog,
+    });
+    registerMacChromeAgentIpc(macChromeHost, { ipcMain, BrowserWindow, log: macChromeLog });
+  }
   registerBrowserIpc({
     ipcMain,
     isPinnedOriginSender,
@@ -7582,7 +7598,8 @@ if (!gotLock) {
     // SIGKILL'd within 4s and `omnigent server stop` has its own exec timeout.
     (async () => {
       const cliPath = resolvedCliPath();
-      await serverManager.shutdown(cliPath);
+      // Mac Chrome exits with its pipe anyway; Browser.close first lets it flush the profile.
+      await Promise.all([serverManager.shutdown(cliPath), macChromeHost?.quitAll()]);
     })()
       .catch(() => {})
       .finally(() => {

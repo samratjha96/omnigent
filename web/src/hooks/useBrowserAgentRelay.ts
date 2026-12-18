@@ -8,6 +8,13 @@
  *  nothing and actions time out cleanly (no headless fallback). An older
  *  desktop build that predates the `browser*` bridge is treated as unsupported,
  *  so the relay never claims an action it couldn't fulfill. */
+import {
+  bindSession,
+  macChromeBridge,
+  macChromeDeviceId,
+  sessionBinding,
+  type MacChromeBridge,
+} from "@/lib/macChrome";
 import { useEffect } from "react";
 import { emitBrowserActionSettled, onBrowserActionRequest } from "@/lib/browserActionBus";
 import type { BrowserActionRequestEvent } from "@/lib/events";
@@ -227,15 +234,94 @@ async function dispatch(
   }
 }
 
+const MAC_CHROME_CORE_ACTIONS = new Set(["navigate", "screenshot", "snapshot", "click", "type"]);
+
+/** Run a claimed action on the session's Mac Chrome tab, shaped as the embedded browser's results. */
+export async function runOnMacChrome(
+  mac: MacChromeBridge,
+  sessionId: string,
+  action: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<ActionResult> {
+  try {
+    const perform = (name: string, params?: Record<string, unknown>) =>
+      mac.agent({ sessionId, op: "perform", action: name, params: params ?? {}, deadlineAt });
+    // The desktop primitives `dispatch` calls, pointed at the Mac's Chrome.
+    const macDesktop: BrowserDesktopBridge = {
+      browserOpenOrNavigate: (_id, url) =>
+        mac.agent({ sessionId, op: "navigate", url, deadlineAt }),
+      browserScreenshot: () => mac.agent({ sessionId, op: "screenshot", deadlineAt }),
+      browserPerformAction: (_id, name, params) => perform(name, params),
+    };
+    // Relay provenance is the relay's; the Mac's Chrome takes trusted input, as host Chrome does.
+    const { provenance: _fromModel, ...modelArgs } = args;
+    const provenance = { sourceHostId: null, realInput: action === "type" };
+    if (MAC_CHROME_CORE_ACTIONS.has(action)) {
+      const sent =
+        action === "click" || action === "type" ? { ...modelArgs, provenance } : modelArgs;
+      return await dispatch(sessionId, action, sent, macDesktop, null, null, false);
+    }
+    if (action === "tabs") {
+      const r = await mac.agent({ sessionId, op: "tabs", params: modelArgs, deadlineAt });
+      return r.ok
+        ? { ok: true, ...(r.data ? { data: r.data } : {}) }
+        : { ok: false, error: r.error };
+    }
+    const r = await perform(action, { ...modelArgs, provenance });
+    if (!r?.ok) return { ok: false, error: r?.error ?? `${action} failed` };
+    try {
+      const data: unknown = r.result ? JSON.parse(r.result) : null;
+      return data && typeof data === "object" && !Array.isArray(data)
+        ? { ok: true, data: data as Record<string, unknown> }
+        : { ok: true };
+    } catch {
+      return { ok: true };
+    }
+  } catch (e) {
+    return { ok: false, error: (e as Error).message };
+  }
+}
+
+const macChromeOffers = new Set<string>();
+
+/**
+ * Offer this desktop's Mac Chrome for a session no desktop runs yet: once per
+ * session and window, only to its owner, and only if the user hasn't answered.
+ */
+export async function offerMacChrome(
+  mac: MacChromeBridge,
+  sessionId: string,
+  deviceId: string,
+): Promise<void> {
+  if (macChromeOffers.has(sessionId)) return;
+  macChromeOffers.add(sessionId);
+  if ((await mac.consent(sessionId, "get").catch(() => false)) === false) return;
+  // Unbound and owned by this user, or nothing to offer.
+  if ((await sessionBinding(sessionId)) !== null) return;
+  if ((await mac.consent(sessionId, "ask").catch(() => false)) !== true) return;
+  await bindSession(sessionId, deviceId);
+}
+
 /** POST the atomic claim FIRST. The server does a check-and-set: the winning
  *  renderer gets `{claimed:true, claim_token}`; losers get `{claimed:false}`
  *  and drop the action. Returns the claim token, or null when this renderer did
  *  not win (or the claim call failed — treat as "not ours"). */
-async function claimAction(conversationId: string, actionId: string): Promise<string | null> {
+async function claimAction(
+  conversationId: string,
+  actionId: string,
+  executor?: { executor: "mac_chrome"; device_id: string },
+): Promise<string | null> {
   try {
     const resp = await authenticatedFetch(
       `/v1/sessions/${encodeURIComponent(conversationId)}/browser/action_claim/${encodeURIComponent(actionId)}`,
-      { method: "POST" },
+      executor
+        ? {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(executor),
+          }
+        : { method: "POST" },
     );
     if (!resp.ok) return null;
     const body = (await resp.json()) as { claimed?: boolean; claim_token?: string };
@@ -301,108 +387,143 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       const actions = await loadRelayActions().catch(() => null);
       // The server's wait starts when it takes the claim, after this.
       const deadlineAt = agentActionDeadlineBeforeClaim();
-      // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
-      const claimToken = await claimAction(sourceConversationId, evt.actionId);
-      if (!claimToken) return;
-      // browser_tabs can open a URL, so it establishes provenance too.
-      const navigates = navigatesAgentBrowser(evt.action);
-      // Every action but a navigation reads or drives the page already open.
-      const needsHostRevalidation = evt.action !== "navigate";
-      let privilegedView = true;
-      if (needsHostRevalidation && desktop.browserHasView) {
-        try {
-          const view = await desktop.browserHasView(sourceConversationId);
-          privilegedView =
-            view.hostIsThisMachine === true ||
-            view.sshPreviewHost === true ||
-            view.trustedRemotePreviewHost === true;
-        } catch {
-          // A failed probe requires current host metadata before acting.
-        }
-      }
-      const revalidateHost = needsHostRevalidation && privilegedView;
-      const sourceHostId =
-        navigates || revalidateHost
-          ? await fetchSessionHostId(sourceConversationId, { queryClient })
-          : null;
-      const readHostOptions = revalidateHost
-        ? {
-            sessionHostProtocol: SESSION_HOST_PROTOCOL,
-            sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
-            trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
-            sourceHostId,
+      // Runs the claimed action in this window's embedded browser.
+      const runEmbedded = async (claimToken: string) => {
+        // browser_tabs can open a URL, so it establishes provenance too.
+        const navigates = navigatesAgentBrowser(evt.action);
+        // Every action but a navigation reads or drives the page already open.
+        const needsHostRevalidation = evt.action !== "navigate";
+        let privilegedView = true;
+        if (needsHostRevalidation && desktop.browserHasView) {
+          try {
+            const view = await desktop.browserHasView(sourceConversationId);
+            privilegedView =
+              view.hostIsThisMachine === true ||
+              view.sshPreviewHost === true ||
+              view.trustedRemotePreviewHost === true;
+          } catch {
+            // A failed probe requires current host metadata before acting.
           }
-        : undefined;
-      const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
-      const sourceIsArcaHost =
-        navigates && sourceHostId !== null
-          ? queryClient
-              .getQueriesData<Host[]>({ queryKey: ["hosts"] })
-              .flatMap(([, rows]) => rows ?? [])
-              .some(
-                (host) => host.host_id === sourceHostId && isArcaHost(host, rememberedArcaHostId),
-              )
-          : false;
-      // The agent browser tools act on the session's current agent tab, within the deadline.
-      const agentDispatch = (
-        ...[id, action, args, bridge, ...rest]: Parameters<typeof dispatch>
-      ) => {
-        const [hostId, rememberedHostId, sourceIsManagedHost, hostOptions] = rest;
-        return actions === null
-          ? Promise.resolve({ ok: false, error: RELAY_LOAD_ERROR })
-          : actions.dispatchAgentBrowserAction(
-              dispatch,
-              id,
-              action,
-              args,
-              bridge,
-              hostId,
-              rememberedHostId,
-              sourceIsManagedHost,
-              { deadlineAt, readHostOptions: hostOptions },
-            );
-      };
-      let result = cancelled
-        ? { ok: false, error: "browser relay context changed" }
-        : await agentDispatch(
-            sourceConversationId,
-            evt.action,
-            evt.args,
-            desktop,
-            sourceHostId,
-            rememberedArcaHostId,
-            sourceIsArcaHost,
-            readHostOptions,
-          );
-      if (
-        !cancelled &&
-        needsHostRevalidation &&
-        !readHostOptions &&
-        !result.ok &&
-        result.error === "Current session host is required to read this browser view"
-      ) {
-        // A view can become host-local after the probe; retry once with fresh provenance.
-        const currentHostId = await fetchSessionHostId(sourceConversationId, { queryClient });
-        result = cancelled
+        }
+        const revalidateHost = needsHostRevalidation && privilegedView;
+        const sourceHostId =
+          navigates || revalidateHost
+            ? await fetchSessionHostId(sourceConversationId, { queryClient })
+            : null;
+        const readHostOptions = revalidateHost
+          ? {
+              sessionHostProtocol: SESSION_HOST_PROTOCOL,
+              sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+              trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+              sourceHostId,
+            }
+          : undefined;
+        const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
+        const sourceIsArcaHost =
+          navigates && sourceHostId !== null
+            ? queryClient
+                .getQueriesData<Host[]>({ queryKey: ["hosts"] })
+                .flatMap(([, rows]) => rows ?? [])
+                .some(
+                  (host) => host.host_id === sourceHostId && isArcaHost(host, rememberedArcaHostId),
+                )
+            : false;
+        // The agent browser tools act on the session's current agent tab, within the deadline.
+        const agentDispatch = (
+          ...[id, action, args, bridge, ...rest]: Parameters<typeof dispatch>
+        ) => {
+          const [hostId, rememberedHostId, sourceIsManagedHost, hostOptions] = rest;
+          return actions === null
+            ? Promise.resolve({ ok: false, error: RELAY_LOAD_ERROR })
+            : actions.dispatchAgentBrowserAction(
+                dispatch,
+                id,
+                action,
+                args,
+                bridge,
+                hostId,
+                rememberedHostId,
+                sourceIsManagedHost,
+                { deadlineAt, readHostOptions: hostOptions },
+              );
+        };
+        let result = cancelled
           ? { ok: false, error: "browser relay context changed" }
           : await agentDispatch(
               sourceConversationId,
               evt.action,
               evt.args,
               desktop,
-              currentHostId,
+              sourceHostId,
               rememberedArcaHostId,
               sourceIsArcaHost,
-              {
-                sessionHostProtocol: SESSION_HOST_PROTOCOL,
-                sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
-                trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
-                sourceHostId: currentHostId,
-              },
+              readHostOptions,
             );
+        if (
+          !cancelled &&
+          needsHostRevalidation &&
+          !readHostOptions &&
+          !result.ok &&
+          result.error === "Current session host is required to read this browser view"
+        ) {
+          // A view can become host-local after the probe; retry once with fresh provenance.
+          const currentHostId = await fetchSessionHostId(sourceConversationId, { queryClient });
+          result = cancelled
+            ? { ok: false, error: "browser relay context changed" }
+            : await agentDispatch(
+                sourceConversationId,
+                evt.action,
+                evt.args,
+                desktop,
+                currentHostId,
+                rememberedArcaHostId,
+                sourceIsArcaHost,
+                {
+                  sessionHostProtocol: SESSION_HOST_PROTOCOL,
+                  sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+                  trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+                  sourceHostId: currentHostId,
+                },
+              );
+        }
+        emitBrowserActionSettled(evt, sourceConversationId, result);
+        await postResult(sourceConversationId, evt.actionId, claimToken, result);
+      };
+      // The session's bound desktop runs it on the Mac's Chrome, once the user allows that.
+      const mac = evt.macChromeEligible ? macChromeBridge() : null;
+      const deviceId = mac ? await macChromeDeviceId().catch(() => null) : null;
+      if (mac && deviceId && evt.boundDevice === deviceId) {
+        const macToken = await claimAction(sourceConversationId, evt.actionId, {
+          executor: "mac_chrome",
+          device_id: deviceId,
+        });
+        if (macToken) {
+          // Asked once the action is held: the server waits only a moment for a claim.
+          const allowed =
+            (await mac.consent(sourceConversationId, "ask").catch(() => false)) === true;
+          if (!allowed || cancelled) {
+            await runEmbedded(macToken);
+            return;
+          }
+          const result = await runOnMacChrome(
+            mac,
+            sourceConversationId,
+            evt.action,
+            evt.args,
+            deadlineAt,
+          );
+          emitBrowserActionSettled(evt, sourceConversationId, result);
+          await postResult(sourceConversationId, evt.actionId, macToken, result);
+          return;
+        }
       }
-      emitBrowserActionSettled(evt, sourceConversationId, result);
-      await postResult(sourceConversationId, evt.actionId, claimToken, result);
+      // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
+      const claimToken = await claimAction(sourceConversationId, evt.actionId);
+      if (!claimToken) return;
+      await runEmbedded(claimToken);
+      // A session no desktop runs yet: offer this one, for its later actions.
+      if (mac && deviceId && evt.boundDevice == null)
+        void offerMacChrome(mac, sourceConversationId, deviceId);
     };
 
     const unsubscribe = onBrowserActionRequest(handler);

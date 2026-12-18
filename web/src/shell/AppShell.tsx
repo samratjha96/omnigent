@@ -1,3 +1,4 @@
+import { runsOnThisMacChrome } from "@/lib/macChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -2689,6 +2690,8 @@ function AppShellImpl() {
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
+      // The Mac's Chrome runs it, so the embedded Browser has nothing to show.
+      if (runsOnThisMacChrome(evt)) return;
       // The agent navigates its current tab (browser_tabs).
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
