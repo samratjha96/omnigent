@@ -123,9 +123,9 @@ async def mac_chrome_eligible(
     instead of the desktop app's embedded browser; the server honours the mark only
     from the session's own runner. Gated on ``chrome_browser`` alone: the desktop
     enforces its URL policy on the Mac, so the host Chrome's
-    ``chrome_browser_agent_tools`` hold-back doesn't apply. The server's answer, on or
-    off, is read again once it is :data:`_LIVE_RECHECK_S` old, so a live flip reaches
-    the next browser action after that.
+    ``chrome_browser_agent_tools`` hold-back doesn't apply. The first answer comes from
+    ``/v1/info``; after that, the server's stamp on each turn and session start
+    (:func:`record_chrome_browser_answer`) carries a live flip, with no polling.
 
     :param server_client: The runner's server client, which reports the feature.
     :param agent_spec: The session's agent spec; without one, or with a sandbox that
@@ -137,14 +137,14 @@ async def mac_chrome_eligible(
         return False
     if agent_spec is None or agent_network_restricted(agent_spec):
         return False
-    # A failed read counts as off, like the host Chrome's flags.
+    # Read once per connection; a failed read counts as off and is retried after
+    # _FAILED_READ_RETRY_S. A successful answer, on or off, is never re-read here: the
+    # server's stamps keep it current, so nothing polls ``/v1/info`` for it.
     return await server_features_all_on(
         server_client,
         (Feature.CHROME_BROWSER.value,),
         keep_last_on_failure=False,
         retry_failed_after_s=_FAILED_READ_RETRY_S,
-        recheck_on_after_s=_LIVE_RECHECK_S,
-        recheck_off_after_s=_LIVE_RECHECK_S,
     )
 
 
@@ -221,6 +221,18 @@ def record_host_chrome_answer(
         values[Feature.CHROME_BROWSER.value] = True
     record_server_features(server_client, values)
     return answer
+
+
+def record_chrome_browser_answer(server_client: httpx.AsyncClient | None, answer: object) -> None:
+    """
+    Record the ``chrome_browser`` answer the server stamped on a message, as if just read.
+
+    It is the server's own answer, apart from the host-Chrome one, so a flip of
+    ``chrome_browser`` alone reaches :func:`mac_chrome_eligible`. An absent answer (an
+    older server) changes nothing.
+    """
+    if isinstance(answer, bool):
+        record_server_features(server_client, {Feature.CHROME_BROWSER.value: answer})
 
 
 async def apply_host_chrome_answer(
