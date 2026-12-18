@@ -426,13 +426,15 @@ async function claimAction(
 /** Why the server didn't let the session's Mac Chrome run an action, for the agent. */
 export function macChromeRefusalNotice(reason: string): string {
   const why =
-    reason === "shared" || reason === "not_private" || reason === "not_owner"
+    reason === "shared"
       ? "only a session its owner doesn't share runs on the owner's Mac Chrome"
-      : reason === "turned_off"
-        ? "the server has the Mac's Chrome turned off"
-        : reason === "binding_changed" || reason === "wrong_device" || reason === "not_bound"
-          ? "the session isn't set to run on this desktop's Mac Chrome now"
-          : `the server didn't allow it (${reason})`;
+      : reason === "not_owner"
+        ? "only the session's owner's desktop runs it on their Mac Chrome"
+        : reason === "turned_off"
+          ? "the server has the Mac's Chrome turned off"
+          : reason === "binding_changed" || reason === "wrong_device" || reason === "not_bound"
+            ? "the session isn't set to run on this desktop's Mac Chrome now"
+            : `the server didn't allow it (${reason})`;
   return `Ran in the desktop's embedded browser, not the session owner's Mac Chrome: ${why}.`;
 }
 
