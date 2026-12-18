@@ -328,4 +328,4 @@ function registerMacChromeAgentIpc(
   });
 }
 
-module.exports = { registerMacChromeAgentIpc, userIdOf };
+module.exports = { registerMacChromeAgentIpc, sessionIdOf, userIdOf };

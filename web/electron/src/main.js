@@ -6872,7 +6872,13 @@ function registerIpc() {
           windowAllowsLocalhost(BrowserWindow.fromWebContents(event.sender), context),
       },
       log: macChromeLog,
-    });    registerMacChromeViewerIpc(macChromeHost, { ipcMain, MessageChannelMain, log: macChromeLog });
+    });    registerMacChromeViewerIpc(macChromeHost, {
+      ipcMain,
+      MessageChannelMain,
+      dialog,
+      BrowserWindow,
+      log: macChromeLog,
+    });
   }
   registerBrowserIpc({
     ipcMain,
