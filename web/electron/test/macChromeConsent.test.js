@@ -66,15 +66,14 @@ describe("macChromeConsent", () => {
     assert.equal(shown, 1);
   });
 
-  it("is revocable, and isn't asked again once revoked", async () => {
-    const { consent, shown } = setup([true]);
+  it("is revocable, and asks again before the session's next action", async () => {
+    const { consent, shown } = setup([true, false]);
     await consent.ask(SERVER, "s1");
     consent.revoke(SERVER, "s1");
-    assert.equal(consent.get(SERVER, "s1"), false);
+    assert.equal(consent.get(SERVER, "s1"), undefined);
     assert.equal(await consent.ask(SERVER, "s1"), false);
-    assert.equal(shown.length, 1);
-    consent.set(SERVER, "s1", true);
-    assert.equal(consent.get(SERVER, "s1"), true);
+    assert.equal(shown.length, 2);
+    assert.equal(typeof consent.set, "undefined", "nothing but the dialog allows");
   });
 
   it("remembers nothing when the dialog gives no answer, and reads a corrupt file as unasked", async () => {
@@ -102,5 +101,56 @@ describe("macChromeConsent", () => {
     assert.equal(options.defaultId, 1);
     assert.equal(options.cancelId, 1);
     assert.match(options.detail, /"T" on https:\/\/omnigent\.example\.com/);
+  });
+
+  it("lets a revoke made while the dialog is open win over its Allow", async () => {
+    let answer;
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-consent-")), "c.json");
+    const consent = createMacChromeConsent({
+      file,
+      showDialog: () =>
+        new Promise((resolve) => {
+          answer = resolve;
+        }),
+    });
+    const asking = consent.ask(SERVER, "s1");
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+    consent.revoke(SERVER, "s1");
+    answer(true);
+    assert.equal(await asking, false);
+    assert.equal(consent.get(SERVER, "s1"), undefined);
+  });
+
+  it("asks again after a no when the user wants to change it", async () => {
+    const { consent, shown } = setup([false, true]);
+    assert.equal(await consent.ask(SERVER, "s1"), false);
+    assert.equal(await consent.ask(SERVER, "s1"), false, "not re-asked on its own");
+    assert.equal(await consent.ask(SERVER, "s1", { again: true }), true);
+    assert.equal(shown.length, 2);
+    assert.equal(consent.get(SERVER, "s1"), true);
+  });
+
+  it("drops answers older than 90 days, and keeps at most the newest 1000", async () => {
+    let clock = Date.parse("2026-01-01T00:00:00Z");
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-consent-")), "c.json");
+    const consent = createMacChromeConsent({
+      file,
+      showDialog: async () => true,
+      now: () => clock,
+    });
+    await consent.ask(SERVER, "old");
+    clock += 91 * 24 * 60 * 60 * 1000;
+    for (let index = 0; index < 1005; index += 1) {
+      clock += 1;
+      // oxlint-disable-next-line no-await-in-loop -- answers in order, newest last
+      await consent.ask(SERVER, `s${index}`);
+    }
+    const saved = JSON.parse(fs.readFileSync(file, "utf8")).sessions;
+    assert.equal(Object.keys(saved).length, 1000);
+    assert.equal(saved[`${SERVER}|old`], undefined);
+    assert.equal(saved[`${SERVER}|s0`], undefined, "the oldest beyond the cap goes");
+    assert.ok(saved[`${SERVER}|s1004`]);
   });
 });

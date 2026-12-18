@@ -410,7 +410,7 @@ export function useBrowserTabs(conversationId: string) {
       if (
         sourceConversationId === conversationId &&
         event.action === "navigate" &&
-        !runsOnThisMacChrome(event)
+        !runsOnThisMacChrome(event, sourceConversationId)
       ) {
         selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
       }

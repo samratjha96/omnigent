@@ -118,8 +118,10 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
       ? {
           version: 1,
           deviceId: () => ipcRenderer.invoke("omnigent:mac-chrome:device-id"),
+          // "get", "ask" (main's own dialog; { again } re-asks after a no) or "revoke".
           consent: (sessionId, op, options = {}) =>
             ipcRenderer.invoke("omnigent:mac-chrome:consent", { sessionId, op, ...options }),
+          available: () => ipcRenderer.invoke("omnigent:mac-chrome:available"),
           agent: (request) => ipcRenderer.invoke("omnigent:mac-chrome:agent", request),
         }
       : undefined,

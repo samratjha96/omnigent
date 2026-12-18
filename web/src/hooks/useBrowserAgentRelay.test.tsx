@@ -16,6 +16,7 @@ vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
 const authenticatedFetch = vi.fn();
 vi.mock("@/lib/identity", () => ({
   authenticatedFetch: (...args: unknown[]) => authenticatedFetch(...args),
+  getCurrentUserId: () => "ada@example.com",
 }));
 const getSessionSlim = vi.fn();
 vi.mock("@/lib/sessionsApi", () => ({
@@ -27,6 +28,8 @@ import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 import { emitBrowserActionRequest, onBrowserActionSettled } from "@/lib/browserActionBus";
 import type { BrowserActionRequestEvent } from "@/lib/events";
 import { useBrowserAgentRelay } from "./useBrowserAgentRelay";
+import { onMacChromeAction, takeEmbeddedFallback } from "@/lib/macChrome";
+import { AGENT_ACTION_EXPIRED_ERROR } from "@/components/BrowserPane/agentTools/deadline";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
 import legacyActions from "../../electron/test/fixtures/browserActions-v0.18.json";
 
@@ -1172,6 +1175,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
   function installMacChrome(
     consent: boolean | null,
     agentResult: Record<string, unknown> = { ok: true },
+    extra: Record<string, unknown> = {},
   ) {
     const macChrome = {
       version: 1,
@@ -1182,6 +1186,7 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
         return true;
       }),
       agent: vi.fn().mockResolvedValue(agentResult),
+      ...extra,
     };
     const bridge = installBridge({ macChrome });
     return { bridge, macChrome };
@@ -1347,10 +1352,19 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
         current_tab_id: "T1",
       },
     });
+    // A session started with the advanced browser tools, which browser_tabs is one of.
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: null,
+      parentSessionId: null,
+      labels: { "omnigent.browser_agent_tools": "on" },
+    }));
     authenticatedFetch
       .mockResolvedValueOnce(WON)
       .mockResolvedValue(jsonResponse({ resolved: true }));
-    await runAction(macEvent("tabs", { action: "list" }, DEVICE));
+    await runAction(macEvent("tabs", { action: "list" }, DEVICE), {
+      source: "conv_tabs_advanced",
+    });
     expect(macChrome.agent).toHaveBeenCalledWith(
       expect.objectContaining({ op: "tabs", params: { action: "list" } }),
     );
@@ -1361,5 +1375,116 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
         current_tab_id: "T1",
       },
     });
+  });
+
+  it("sends the lease and the user with each call, and tells listeners first", async () => {
+    const { macChrome } = installMacChrome(true);
+    const heard: string[] = [];
+    const stop = onMacChromeAction((session, action) => heard.push(`${session}:${action}`));
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_lease"));
+    stop();
+    expect(macChrome.agent).toHaveBeenCalledWith(
+      expect.objectContaining({
+        actionId: "baction_lease",
+        claimToken: "tok_1",
+        userId: "ada@example.com",
+        step: 1,
+      }),
+    );
+    expect(heard).toEqual([`${CONV}:navigate`]);
+  });
+
+  it("doesn't run an action whose time ran out while the user answered", async () => {
+    const { macChrome } = installMacChrome(null);
+    const realNow = Date.now;
+    macChrome.consent.mockImplementation(async (_session: string, op: string) => {
+      if (op !== "ask") return null;
+      // The user took a minute to answer.
+      const answeredAt = realNow() + 60_000;
+      Date.now = () => answeredAt;
+      return true;
+    });
+    try {
+      authenticatedFetch
+        .mockResolvedValueOnce(WON)
+        .mockResolvedValue(jsonResponse({ resolved: true }));
+      await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_late"));
+    } finally {
+      Date.now = realNow;
+    }
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(postedResult().result).toEqual({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
+  });
+
+  it("holds the Mac's Chrome to the window's advanced-tools switch, as the embedded browser is", async () => {
+    const { macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("drag", { from: "#a", to: "#b" }, DEVICE, "baction_drag"));
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    const { result } = postedResult() as { result: { ok: boolean; error?: string } };
+    expect(result.ok).toBe(false);
+    expect(result.error).toBeTruthy();
+  });
+
+  it("runs the action in the embedded browser when Chrome can't run on this Mac", async () => {
+    const { bridge, macChrome } = installMacChrome(true, {
+      ok: false,
+      error: "Google Chrome is not installed",
+      unavailable: true,
+    });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(
+      macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_nochrome"),
+    );
+    expect(macChrome.agent).toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: { ok: true, data: { final_url: "https://example.com" } },
+      claim_token: "tok_1",
+    });
+    expect(takeEmbeddedFallback("baction_nochrome")).toBe(true);
+  });
+
+  it("offers nothing once the session was answered, or where Chrome can't run", async () => {
+    for (const [session, consent, available] of [
+      ["conv_offer_answered", true, true],
+      ["conv_offer_no_chrome", null, false],
+    ] as const) {
+      authenticatedFetch.mockReset();
+      const { macChrome } = installMacChrome(
+        consent,
+        { ok: true },
+        { available: vi.fn().mockResolvedValue({ ok: available, reason: "chrome_not_installed" }) },
+      );
+      authenticatedFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
+        if (url.includes("/action_claim/")) return WON;
+        if (url.endsWith("/chrome_browser/desktop") && !init?.method) {
+          return jsonResponse({ device_id: null });
+        }
+        return jsonResponse({ resolved: true });
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one session per case
+      await runAction(
+        macEvent("navigate", { url: "https://example.com" }, null, `baction_${session}`),
+        {
+          source: session,
+        },
+      );
+      // oxlint-disable-next-line no-await-in-loop -- the offer would run after the result
+      await new Promise((resolve) => {
+        setTimeout(resolve, 20);
+      });
+      expect(macChrome.consent).not.toHaveBeenCalledWith(session, "ask");
+      expect(
+        authenticatedFetch.mock.calls.some((c) => (c[1] as { method?: string })?.method === "PUT"),
+      ).toBe(false);
+    }
   });
 });

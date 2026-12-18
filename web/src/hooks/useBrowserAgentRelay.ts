@@ -12,7 +12,11 @@ import {
   bindSession,
   macChromeBridge,
   macChromeDeviceId,
+  noteEmbeddedFallback,
+  notifyMacChromeAction,
+  rememberMacChromeConsent,
   sessionBinding,
+  type MacChromeAgentRequest,
   type MacChromeBridge,
 } from "@/lib/macChrome";
 import { useEffect } from "react";
@@ -32,12 +36,15 @@ import {
   withPreviewHostRetry,
 } from "@/lib/previewHostOptions";
 import { browserViewOwnerId } from "@/lib/browserTabs";
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { useQueryClient } from "@tanstack/react-query";
 import { loadOnce } from "@/lib/loadOnce";
 import { isArcaHost, readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 import { navigatesAgentBrowser } from "@/components/BrowserPane/agentTools/actionKinds";
-import { agentActionDeadlineBeforeClaim } from "@/components/BrowserPane/agentTools/deadline";
+import {
+  AGENT_ACTION_EXPIRED_ERROR,
+  agentActionDeadlineBeforeClaim,
+} from "@/components/BrowserPane/agentTools/deadline";
 import type { Host } from "@/hooks/useHosts";
 
 /** Subset of `window.omnigentDesktop` the relay calls (typed locally, not via
@@ -236,50 +243,75 @@ async function dispatch(
 
 const MAC_CHROME_CORE_ACTIONS = new Set(["navigate", "screenshot", "snapshot", "click", "type"]);
 
-/** Run a claimed action on the session's Mac Chrome tab, shaped as the embedded browser's results. */
+/**
+ * Run a claimed action on the session's Mac Chrome tab, shaped as the embedded
+ * browser's results. `unavailable` says Chrome can't run here (not installed,
+ * say), so the action should run in the embedded browser instead.
+ */
 export async function runOnMacChrome(
   mac: MacChromeBridge,
   sessionId: string,
   action: string,
   args: Record<string, unknown>,
-  deadlineAt: number,
-): Promise<ActionResult> {
+  {
+    actionId,
+    claimToken,
+    deadlineAt,
+  }: { actionId: string; claimToken: string; deadlineAt: number },
+): Promise<{ result: ActionResult; unavailable: boolean }> {
+  let unavailable = false;
+  let step = 0;
+  const userId = getCurrentUserId() ?? "local";
+  const call = async (
+    request: Omit<MacChromeAgentRequest, "actionId" | "claimToken" | "userId" | "deadlineAt">,
+  ) => {
+    step += 1;
+    const answer = await mac.agent({ ...request, actionId, claimToken, userId, step, deadlineAt });
+    if (answer.unavailable) unavailable = true;
+    return answer;
+  };
   try {
     const perform = (name: string, params?: Record<string, unknown>) =>
-      mac.agent({ sessionId, op: "perform", action: name, params: params ?? {}, deadlineAt });
+      call({ sessionId, op: "perform", action: name, params: params ?? {} });
     // The desktop primitives `dispatch` calls, pointed at the Mac's Chrome.
     const macDesktop: BrowserDesktopBridge = {
-      browserOpenOrNavigate: (_id, url) =>
-        mac.agent({ sessionId, op: "navigate", url, deadlineAt }),
-      browserScreenshot: () => mac.agent({ sessionId, op: "screenshot", deadlineAt }),
+      browserOpenOrNavigate: (_id, url) => call({ sessionId, op: "navigate", url }),
+      browserScreenshot: () => call({ sessionId, op: "screenshot" }),
       browserPerformAction: (_id, name, params) => perform(name, params),
     };
     // Relay provenance is the relay's; the Mac's Chrome takes trusted input, as host Chrome does.
     const { provenance: _fromModel, ...modelArgs } = args;
     const provenance = { sourceHostId: null, realInput: action === "type" };
+    let result: ActionResult;
     if (MAC_CHROME_CORE_ACTIONS.has(action)) {
       const sent =
         action === "click" || action === "type" ? { ...modelArgs, provenance } : modelArgs;
-      return await dispatch(sessionId, action, sent, macDesktop, null, null, false);
-    }
-    if (action === "tabs") {
-      const r = await mac.agent({ sessionId, op: "tabs", params: modelArgs, deadlineAt });
-      return r.ok
+      result = await dispatch(sessionId, action, sent, macDesktop, null, null, false);
+    } else if (action === "tabs") {
+      const r = await call({ sessionId, op: "tabs", params: modelArgs });
+      result = r.ok
         ? { ok: true, ...(r.data ? { data: r.data } : {}) }
         : { ok: false, error: r.error };
+    } else {
+      const r = await perform(action, { ...modelArgs, provenance });
+      if (!r?.ok) {
+        result = { ok: false, error: r?.error ?? `${action} failed` };
+      } else {
+        let data: unknown = null;
+        try {
+          data = r.result ? JSON.parse(r.result) : null;
+        } catch {
+          data = null;
+        }
+        result =
+          data && typeof data === "object" && !Array.isArray(data)
+            ? { ok: true, data: data as Record<string, unknown> }
+            : { ok: true };
+      }
     }
-    const r = await perform(action, { ...modelArgs, provenance });
-    if (!r?.ok) return { ok: false, error: r?.error ?? `${action} failed` };
-    try {
-      const data: unknown = r.result ? JSON.parse(r.result) : null;
-      return data && typeof data === "object" && !Array.isArray(data)
-        ? { ok: true, data: data as Record<string, unknown> }
-        : { ok: true };
-    } catch {
-      return { ok: true };
-    }
+    return { result, unavailable };
   } catch (e) {
-    return { ok: false, error: (e as Error).message };
+    return { result: { ok: false, error: (e as Error).message }, unavailable };
   }
 }
 
@@ -287,7 +319,8 @@ const macChromeOffers = new Set<string>();
 
 /**
  * Offer this desktop's Mac Chrome for a session no desktop runs yet: once per
- * session and window, only to its owner, and only if the user hasn't answered.
+ * session and window, only to its owner, only where Chrome can run, and only
+ * if the user was never asked. A session unbound after an answer stays as it is.
  */
 export async function offerMacChrome(
   mac: MacChromeBridge,
@@ -296,11 +329,13 @@ export async function offerMacChrome(
 ): Promise<void> {
   if (macChromeOffers.has(sessionId)) return;
   macChromeOffers.add(sessionId);
-  if ((await mac.consent(sessionId, "get").catch(() => false)) === false) return;
+  if ((await mac.consent(sessionId, "get").catch(() => false)) !== null) return;
+  if (mac.available && !(await mac.available().catch(() => ({ ok: false }))).ok) return;
   // Unbound and owned by this user, or nothing to offer.
   if ((await sessionBinding(sessionId)) !== null) return;
-  if ((await mac.consent(sessionId, "ask").catch(() => false)) !== true) return;
-  await bindSession(sessionId, deviceId);
+  const allowed = (await mac.consent(sessionId, "ask").catch(() => false)) === true;
+  rememberMacChromeConsent(sessionId, allowed);
+  if (allowed) await bindSession(sessionId, deviceId);
 }
 
 /** POST the atomic claim FIRST. The server does a check-and-set: the winning
@@ -501,19 +536,50 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
           // Asked once the action is held: the server waits only a moment for a claim.
           const allowed =
             (await mac.consent(sourceConversationId, "ask").catch(() => false)) === true;
+          rememberMacChromeConsent(sourceConversationId, allowed);
           if (!allowed || cancelled) {
+            noteEmbeddedFallback(evt.actionId);
             await runEmbedded(macToken);
             return;
           }
-          const result = await runOnMacChrome(
+          const post = async (result: ActionResult) => {
+            emitBrowserActionSettled(evt, sourceConversationId, result);
+            await postResult(sourceConversationId, evt.actionId, macToken, result);
+          };
+          // The answer may have come after the agent was told this timed out: then it doesn't run.
+          if (Date.now() >= deadlineAt) {
+            await post({ ok: false, error: AGENT_ACTION_EXPIRED_ERROR });
+            return;
+          }
+          // The window's advanced-tools switch and the session's tools gate it, as they do embedded.
+          const refused =
+            actions === null
+              ? RELAY_LOAD_ERROR
+              : await actions.macChromeToolsError(
+                  sourceConversationId,
+                  evt.action,
+                  evt.args,
+                  deadlineAt,
+                );
+          if (refused) {
+            await post({ ok: false, error: refused });
+            return;
+          }
+          notifyMacChromeAction(sourceConversationId, evt.action);
+          const { result, unavailable } = await runOnMacChrome(
             mac,
             sourceConversationId,
             evt.action,
             evt.args,
-            deadlineAt,
+            { actionId: evt.actionId, claimToken: macToken, deadlineAt },
           );
-          emitBrowserActionSettled(evt, sourceConversationId, result);
-          await postResult(sourceConversationId, evt.actionId, macToken, result);
+          if (unavailable) {
+            // Chrome can't run on this Mac: the embedded browser does it, with the same claim.
+            noteEmbeddedFallback(evt.actionId);
+            await runEmbedded(macToken);
+            return;
+          }
+          await post(result);
           return;
         }
       }

@@ -327,6 +327,23 @@ async function changeTabs(
  * Desktop apps without the advanced tools run that dispatch as is.
  * Never throws: errors come back as `{ ok: false, error }`.
  */
+/**
+ * Why `action` may not run on the desktop's Mac Chrome under this window's
+ * advanced-tools switch and the session's own tools, or null when it may: the
+ * same gates the embedded browser's actions pass.
+ */
+export async function macChromeToolsError(
+  sessionId: string,
+  action: string,
+  args: Record<string, unknown>,
+  deadlineAt: number,
+): Promise<string | null> {
+  return (
+    browserAgentToolsOffError(action, args) ??
+    (await advancedToolsNotInSessionError(sessionId, action, args, deadlineAt))
+  );
+}
+
 export async function dispatchAgentBrowserAction<D extends object, R extends AgentActionResult>(
   dispatch: Dispatch<D, R>,
   sessionId: string,

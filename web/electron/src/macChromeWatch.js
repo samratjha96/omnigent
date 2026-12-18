@@ -5,13 +5,18 @@
 // the Mac's own network vantage point. It fails closed:
 // - every request waits for the policy (browserUrlPolicy.js, never the Mac's
 //   localhost or private networks) before Chrome sends it;
-// - a frame or worker it can't hold is never resumed, and the page is then
-//   not shown to the agent;
-// - a document Chrome fetched from an address the policy refuses (a DNS answer
-//   that changed after the check), or one that opened a WebSocket to such a
-//   host, is withheld from the agent.
+// - a frame or worker it can't hold is never resumed, and while it lives the
+//   page is not shown to the agent;
+// - a page Chrome fetched anything for from an address the policy refuses (a
+//   DNS answer that changed after the check, a redirect hop), or that opened a
+//   WebSocket to such a host, is withheld from the agent.
 
-const { checkAgentNavigation, isAgentConnectionAllowed } = require("./browserUrlPolicy");
+const {
+  checkAgentNavigation,
+  isAgentConnectionAllowed,
+  isAgentNavigationAllowed,
+  isProxyAddress,
+} = require("./browserUrlPolicy");
 
 const FETCH_PATTERNS = { patterns: [{ urlPattern: "*", requestStage: "Request" }] };
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
@@ -21,13 +26,17 @@ const MAX_DOCUMENTS = 64;
 const VERDICT_TIMEOUT_MS = 5000;
 // Schemes that fetch nothing from the network.
 const LOCAL_SCHEMES = new Set(["about:", "data:", "blob:"]);
+// A dedicated worker's requests pass through its page's Fetch, and Chrome has no Fetch domain on it.
+const PAGE_FETCHED_TYPES = new Set(["worker"]);
+// A new service worker answers nothing until it runs, so its guard is sent, not awaited, before it does.
+const PIPELINED_TYPES = new Set(["service_worker", "shared_worker"]);
 
 const UNSEEN_ERROR =
   "the agent hasn't seen where this page was loaded from; reload it with browser_reload, or navigate to it, first";
 const UNGUARDED_ERROR =
   "the desktop couldn't hold one of this page's frames or workers to the agent's network policy, so the page isn't shown to the agent";
 const CHECKING_ERROR =
-  "the page opened a WebSocket the desktop is still checking; try again in a moment";
+  "the page opened a connection the desktop is still checking; try again in a moment";
 const WATCH_ENDED_ERROR = "the desktop stopped watching this tab; try again";
 
 function withTimeout(promise, ms, value) {
@@ -38,18 +47,33 @@ function withTimeout(promise, ms, value) {
   return Promise.race([promise, late]).finally(() => clearTimeout(timer));
 }
 
+function protocolOf(url) {
+  try {
+    return new URL(url).protocol;
+  } catch {
+    return "";
+  }
+}
+
 class MacChromeWatch {
-  constructor(page, { resolveHost, now = Date.now, log = () => {} } = {}) {
+  constructor(
+    page,
+    { resolveHost, resolveProxy, onBlocked = () => {}, now = Date.now, log = () => {} } = {},
+  ) {
     this.page = page;
+    this.onBlocked = onBlocked;
     this.resolveHost = resolveHost;
+    this.resolveProxy = resolveProxy;
     this.now = now;
     this.log = log;
     this.verdicts = new Map();
     this.documents = new Map();
     this.mainFrameId = null;
     this.currentLoaderId = null;
-    this.unguarded = false;
-    this.checkingSockets = 0;
+    // Child session id → its target, and the children that couldn't be held (until they go).
+    this.children = new Map();
+    this.unguarded = new Set();
+    this.checking = 0;
     this.ended = false;
     this.onMessage = (_event, method, params, sessionId) => this.onEvent(method, params, sessionId);
   }
@@ -80,11 +104,17 @@ class MacChromeWatch {
   /** Why the agent may not see the page now, or null when it may. */
   documentError() {
     if (this.ended) return WATCH_ENDED_ERROR;
-    if (this.unguarded) return UNGUARDED_ERROR;
-    if (this.checkingSockets > 0) return CHECKING_ERROR;
+    if (this.unguarded.size > 0) return UNGUARDED_ERROR;
+    if (this.checking > 0) return CHECKING_ERROR;
     const document = this.documents.get(this.currentLoaderId);
     if (!document) return UNSEEN_ERROR;
     return document.error;
+  }
+
+  /** Whether `targetId` is one of this tab's frames or workers, so a pop-up it opens is the agent's. */
+  hasChildTarget(targetId) {
+    for (const child of this.children.values()) if (child.targetId === targetId) return true;
+    return false;
   }
 
   /** The policy's verdict for a URL, reused per origin for a while. */
@@ -100,16 +130,13 @@ class MacChromeWatch {
       return { ok: false, error: `navigation blocked: ${protocol || "this"} URLs aren't allowed` };
     }
     const httpUrl = url.replace(/^ws/i, "http");
-    const { origin } = new URL(httpUrl);
+    const { origin, hostname } = new URL(httpUrl);
     const cached = this.verdicts.get(origin);
     if (cached && this.now() - cached.at < VERDICT_TTL_MS) return cached.verdict;
     const verdict = await withTimeout(
       checkAgentNavigation(httpUrl, this.resolveHost ? { resolveHost: this.resolveHost } : {}),
       VERDICT_TIMEOUT_MS,
-      {
-        ok: false,
-        error: `navigation blocked: checking "${new URL(httpUrl).hostname}" took too long`,
-      },
+      { ok: false, error: `navigation blocked: checking "${hostname}" took too long` },
     );
     this.verdicts.delete(origin);
     this.verdicts.set(origin, { at: this.now(), verdict });
@@ -118,16 +145,21 @@ class MacChromeWatch {
   }
 
   recordDocument(loaderId, url, error) {
+    const earlier = this.documents.get(loaderId);
     this.documents.delete(loaderId);
-    this.documents.set(loaderId, { url, error });
-    if (this.documents.size > MAX_DOCUMENTS)
+    // A refused redirect hop stays against the document it led to.
+    this.documents.set(loaderId, { url, error: earlier?.error ?? error });
+    if (this.documents.size > MAX_DOCUMENTS) {
       this.documents.delete(this.documents.keys().next().value);
+    }
   }
 
-  taintCurrent(error) {
-    const current = this.documents.get(this.currentLoaderId);
-    if (current && !current.error) current.error = error;
-    else if (!current && this.currentLoaderId) this.recordDocument(this.currentLoaderId, "", error);
+  taint(loaderId, error) {
+    const target = loaderId ?? this.currentLoaderId;
+    if (!target) return;
+    const document = this.documents.get(target);
+    if (document) document.error ??= error;
+    else this.recordDocument(target, "", error);
   }
 
   send(method, params, sessionId) {
@@ -140,6 +172,7 @@ class MacChromeWatch {
 
   onEvent(method, params, sessionId) {
     if (this.ended) return;
+    const own = !sessionId || sessionId === this.page.sessionId;
     switch (method) {
       case "Fetch.requestPaused":
         void this.onRequest(params, sessionId);
@@ -147,9 +180,13 @@ class MacChromeWatch {
       case "Target.attachedToTarget":
         void this.guardChild(params);
         return;
+      case "Target.detachedFromTarget":
+        this.children.delete(params.sessionId);
+        this.unguarded.delete(params.sessionId);
+        return;
       case "Page.frameNavigated":
         // The page's own events carry "" for their session, as Electron's debugger does.
-        if (!params.frame?.parentId && (!sessionId || sessionId === this.page.sessionId)) {
+        if (!params.frame?.parentId && own) {
           this.mainFrameId = params.frame.id;
           this.currentLoaderId = params.frame.loaderId;
           // A document that needed no network (about:blank) has no response to judge.
@@ -161,8 +198,14 @@ class MacChromeWatch {
           }
         }
         return;
+      case "Network.requestWillBeSent":
+        // A redirect hop's response is judged like any other: it may have come from a refused address.
+        if (params.redirectResponse) {
+          void this.judgeResponse({ ...params, response: params.redirectResponse }, own);
+        }
+        return;
       case "Network.responseReceived":
-        if (params.type === "Document") this.onDocument(params);
+        void this.judgeResponse(params, own);
         return;
       case "Network.webSocketCreated":
         void this.onWebSocket(params);
@@ -182,55 +225,86 @@ class MacChromeWatch {
     const reply = verdict.ok
       ? this.send("Fetch.continueRequest", { requestId }, sessionId)
       : this.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sessionId);
-    if (!verdict.ok) this.log(`Mac Chrome blocked an agent tab's request: ${verdict.error}`);
+    if (!verdict.ok) {
+      this.log(`Mac Chrome blocked an agent tab's request: ${verdict.error}`);
+      // The user's own navigations in this tab are held too; the viewer can say why.
+      try {
+        this.onBlocked({ targetId: this.page.targetId, url: request.url, error: verdict.error });
+      } catch {
+        /* a listener's own bug */
+      }
+    }
     await reply.catch(() => {});
   }
 
-  onDocument({ loaderId, frameId, response }) {
-    const connection = isAgentConnectionAllowed(response.url, response.remoteIPAddress);
-    const error = connection.ok ? null : connection.error;
-    if (frameId === this.mainFrameId) {
-      this.recordDocument(loaderId, response.url, error);
-    } else if (error) {
-      // A frame Chrome fetched from a refused address taints the page that shows it.
-      this.taintCurrent(error);
+  // Whatever came in, by where Chrome connected for it: as the runner's _judge_response does.
+  async judgeResponse({ type, frameId, loaderId, response }, own) {
+    const url = String(response?.url ?? "");
+    if (!/^https?:\/\//i.test(url)) return;
+    const mainDocument = own && type === "Document" && frameId === this.mainFrameId;
+    const ip = response.remoteIPAddress || null;
+    // Without a connection (a cache, a service worker), by its URL alone.
+    let verdict = ip ? isAgentConnectionAllowed(url, ip) : isAgentNavigationAllowed(url);
+    if (!verdict.ok && ip && this.resolveProxy) {
+      // Through a proxy the connected address is the proxy's; that one is allowed.
+      this.checking += 1;
+      try {
+        const proxied = await isProxyAddress(ip, await this.resolveProxy(url), this.resolveHost);
+        if (proxied) verdict = { ok: true };
+      } catch {
+        /* unknown: stays refused */
+      } finally {
+        this.checking -= 1;
+      }
     }
+    const document = mainDocument ? loaderId : this.currentLoaderId;
+    if (mainDocument) this.recordDocument(loaderId, url, verdict.ok ? null : verdict.error);
+    else if (!verdict.ok) this.taint(document, verdict.error);
   }
 
   async onWebSocket({ url }) {
-    this.checkingSockets += 1;
+    this.checking += 1;
     try {
       const verdict = await this.verdictFor(url);
-      if (!verdict.ok) this.taintCurrent(verdict.error);
+      if (!verdict.ok)
+        this.taint(null, `the page opened a WebSocket the agent may not: ${verdict.error}`);
     } finally {
-      this.checkingSockets -= 1;
+      this.checking -= 1;
     }
   }
 
   // A child frame or worker waits for this before it runs; one that can't be held stays paused.
-  async guardChild({ sessionId, waitingForDebugger }) {
+  async guardChild({ sessionId, targetInfo = {}, waitingForDebugger }) {
+    const type = targetInfo.type;
+    this.children.set(sessionId, { targetId: targetInfo.targetId, type });
+    const guards = [
+      ["Network.enable", {}],
+      ...(PAGE_FETCHED_TYPES.has(type) ? [] : [["Fetch.enable", FETCH_PATTERNS]]),
+      ["Target.setAutoAttach", AUTO_ATTACH],
+    ];
     try {
-      await this.send("Network.enable", {}, sessionId);
-      await this.send("Fetch.enable", FETCH_PATTERNS, sessionId);
-      await this.send("Target.setAutoAttach", AUTO_ATTACH, sessionId).catch(() => {});
-      if (waitingForDebugger) await this.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
+      if (PIPELINED_TYPES.has(type)) {
+        // Commands run in the order sent, so the guards are on before the worker runs.
+        const sent = guards.map(([method, params]) => this.send(method, params, sessionId));
+        if (waitingForDebugger)
+          sent.push(this.send("Runtime.runIfWaitingForDebugger", {}, sessionId));
+        await Promise.all(sent);
+      } else {
+        for (const [method, params] of guards) {
+          // oxlint-disable-next-line no-await-in-loop -- each guard is on before the child runs
+          await this.send(method, params, sessionId);
+        }
+        if (waitingForDebugger) await this.send("Runtime.runIfWaitingForDebugger", {}, sessionId);
+      }
     } catch (error) {
-      this.unguarded = true;
-      this.log(`Mac Chrome couldn't guard a child of an agent tab: ${error.message}`);
+      this.unguarded.add(sessionId);
+      this.log(`Mac Chrome couldn't guard a ${type ?? "child"} of an agent tab: ${error.message}`);
     }
   }
 
   stop() {
     this.ended = true;
     this.page.removeListener("message", this.onMessage);
-  }
-}
-
-function protocolOf(url) {
-  try {
-    return new URL(url).protocol;
-  } catch {
-    return "";
   }
 }
 

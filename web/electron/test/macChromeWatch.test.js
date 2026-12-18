@@ -163,4 +163,113 @@ describe("macChromeWatch — child frames and workers", () => {
     assert.ok(!methods.includes("Runtime.runIfWaitingForDebugger"));
     assert.equal(watch.documentError(), UNGUARDED_ERROR);
   });
+
+  it("doesn't ask a dedicated worker for Fetch, and keeps its page usable", async () => {
+    const { browser, targetId, watch } = await setup();
+    browser.attachChild(targetId, "WORKER1", "worker");
+    await tick();
+    await tick();
+    const methods = browser.commands("WORKER1").map((m) => m.method);
+    assert.ok(!methods.includes("Fetch.enable"));
+    assert.equal(methods.at(-1), "Runtime.runIfWaitingForDebugger");
+    assert.equal(watch.documentError(), null);
+  });
+
+  it("guards a new service worker without waiting on replies it gives only once running", async () => {
+    const { browser, targetId, watch } = await setup();
+    browser.attachChild(targetId, "SW1", "service_worker");
+    await tick();
+    await tick();
+    const methods = browser.commands("SW1").map((m) => m.method);
+    assert.deepEqual(methods, [
+      "Network.enable",
+      "Fetch.enable",
+      "Target.setAutoAttach",
+      "Runtime.runIfWaitingForDebugger",
+    ]);
+    assert.equal(watch.documentError(), null);
+  });
+
+  it("fails closed when a child's own auto-attach can't be set, until that child goes", async () => {
+    const { browser, targetId, watch } = await setup();
+    browser.failChildCommand = "Target.setAutoAttach";
+    browser.attachChild(targetId, "FRAME3");
+    await tick();
+    await tick();
+    assert.ok(
+      !browser.commands("FRAME3").some((m) => m.method === "Runtime.runIfWaitingForDebugger"),
+    );
+    assert.equal(watch.documentError(), UNGUARDED_ERROR);
+    browser.detachChild(targetId, "FRAME3");
+    await tick();
+    assert.equal(watch.documentError(), null);
+  });
+});
+
+describe("macChromeWatch — every response, by where Chrome connected", () => {
+  const response = (url, remoteIPAddress, extra = {}) => ({
+    type: "XHR",
+    frameId: "Fother",
+    loaderId: "Lother",
+    response: { url, remoteIPAddress },
+    ...extra,
+  });
+
+  it("withholds a page whose fetch or script came from a private address", async () => {
+    const { browser, targetId, page, watch } = await setup();
+    await page.sendCommand("Page.navigate", { url: "https://public.example/" });
+    await tick();
+    assert.equal(watch.documentError(), null);
+    browser.emitToPage(
+      targetId,
+      "Network.responseReceived",
+      response("https://public.example/api", "10.0.0.7"),
+    );
+    await tick();
+    assert.match(watch.documentError(), /10\.0\.0\.7|blocked|not allowed/i);
+  });
+
+  it("holds a refused redirect hop against the document it led to", async () => {
+    const { browser, targetId, watch } = await setup();
+    const page = browser.targets.get(targetId);
+    browser.emitToPage(targetId, "Network.requestWillBeSent", {
+      type: "Document",
+      frameId: page.frameId,
+      loaderId: "LREDIRECT",
+      request: { url: "https://public.example/landing" },
+      redirectResponse: {
+        url: "https://public.example/hop",
+        remoteIPAddress: "192.168.0.10",
+        status: 302,
+      },
+    });
+    browser.emitToPage(targetId, "Network.responseReceived", {
+      type: "Document",
+      frameId: page.frameId,
+      loaderId: "LREDIRECT",
+      response: { url: "https://public.example/landing", remoteIPAddress: "93.184.215.14" },
+    });
+    browser.emitToPage(targetId, "Page.frameNavigated", {
+      frame: { id: page.frameId, loaderId: "LREDIRECT", url: "https://public.example/landing" },
+    });
+    await tick();
+    assert.match(watch.documentError(), /192\.168\.0\.10|blocked|not allowed/i);
+  });
+
+  it("accepts a private address that is the Mac's proxy", async () => {
+    const browser = new FakeCdpBrowser({ ipFor: () => "10.0.0.2" });
+    const connection = new CdpConnection(browser.transport());
+    const [targetId] = browser.targets.keys();
+    const page = await connection.attachToTarget(targetId);
+    const watch = new MacChromeWatch(page, {
+      resolveHost: async (hostname) =>
+        hostname === "proxy.corp" ? ["10.0.0.2"] : ["93.184.215.14"],
+      resolveProxy: async () => "PROXY proxy.corp:3128",
+    });
+    await watch.start();
+    await page.sendCommand("Page.navigate", { url: "https://public.example/" });
+    await tick();
+    await tick();
+    assert.equal(watch.documentError(), null);
+  });
 });

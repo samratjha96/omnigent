@@ -8,6 +8,13 @@ import { authenticatedFetch } from "@/lib/identity";
 
 export interface MacChromeAgentRequest {
   sessionId: string;
+  /** The server's lease for this action: its id and the claim token this device won. */
+  actionId: string;
+  claimToken: string;
+  /** Which of the server's users this window is, for that user's own Chrome profile. */
+  userId: string;
+  /** Counts the calls one action makes, so main runs each once. */
+  step?: number;
   op: "navigate" | "screenshot" | "perform" | "tabs";
   deadlineAt: number;
   url?: string;
@@ -21,9 +28,12 @@ export interface MacChromeAgentResult {
   result?: string;
   dataUrl?: string;
   data?: Record<string, unknown>;
+  /** Chrome can't run on this Mac (not installed, say): the embedded browser should. */
+  unavailable?: boolean;
 }
 
-export type MacChromeConsentOp = "get" | "ask" | "allow" | "revoke";
+/** Only main's own dialog (`ask`) can allow; `revoke` takes it back. */
+export type MacChromeConsentOp = "get" | "ask" | "revoke";
 
 /** The desktop bridge's Mac Chrome surface (`preload.js`); absent off macOS and in older shells. */
 export interface MacChromeBridge {
@@ -33,9 +43,11 @@ export interface MacChromeBridge {
   consent: (
     sessionId: string,
     op: MacChromeConsentOp,
-    options?: { sessionTitle?: string },
+    options?: { sessionTitle?: string; again?: boolean },
   ) => Promise<boolean | null>;
   agent: (request: MacChromeAgentRequest) => Promise<MacChromeAgentResult>;
+  /** Whether Chrome can run here, without launching it; absent in the first shells with the bridge. */
+  available?: () => Promise<{ ok: boolean; reason?: string }>;
 }
 
 function isMacChromeBridge(value: unknown): value is MacChromeBridge {
@@ -67,17 +79,68 @@ export async function macChromeDeviceId(): Promise<string | null> {
   return knownDeviceId;
 }
 
-/** Whether this desktop runs an agent action on its Mac Chrome rather than the embedded browser. */
-export function runsOnThisMacChrome(event: {
-  macChromeEligible?: boolean;
-  boundDevice?: string | null;
-}): boolean {
+// The sessions whose answer this window has heard, so listeners know a declined one runs embedded.
+const knownConsent = new Map<string, boolean>();
+
+export function rememberMacChromeConsent(sessionId: string, allowed: boolean | null): void {
+  if (allowed === null) knownConsent.delete(sessionId);
+  else knownConsent.set(sessionId, allowed);
+}
+
+/**
+ * Whether this desktop runs an agent action on its Mac Chrome rather than the
+ * embedded browser: the runner allows it, the session is bound here, and the
+ * user hasn't declined for this session.
+ */
+export function runsOnThisMacChrome(
+  event: { macChromeEligible?: boolean; boundDevice?: string | null },
+  sessionId?: string | null,
+): boolean {
   return (
     event.macChromeEligible === true &&
     knownDeviceId !== null &&
     typeof event.boundDevice === "string" &&
-    event.boundDevice === knownDeviceId
+    event.boundDevice === knownDeviceId &&
+    (!sessionId || knownConsent.get(sessionId) !== false)
   );
+}
+
+type MacChromeActionListener = (sessionId: string, action: string) => void;
+const macChromeActionListeners = new Set<MacChromeActionListener>();
+
+/** Tell listeners the Mac's Chrome is about to run an agent action (it was allowed and claimed). */
+export function notifyMacChromeAction(sessionId: string, action: string): void {
+  for (const listener of macChromeActionListeners) {
+    try {
+      listener(sessionId, action);
+    } catch (error) {
+      console.warn("[mac-chrome] action listener failed", error);
+    }
+  }
+}
+
+/** Hear each agent action the Mac's Chrome runs, e.g. to show its Chrome browser tab. */
+export function onMacChromeAction(listener: MacChromeActionListener): () => void {
+  macChromeActionListeners.add(listener);
+  return () => {
+    macChromeActionListeners.delete(listener);
+  };
+}
+
+// Actions this window ran in the embedded browser after all (a "Don't Allow", say), by id.
+const embeddedFallbacks = new Set<string>();
+
+export function noteEmbeddedFallback(actionId: string): void {
+  embeddedFallbacks.add(actionId);
+  if (embeddedFallbacks.size > 100) {
+    const oldest = embeddedFallbacks.values().next();
+    if (!oldest.done) embeddedFallbacks.delete(oldest.value);
+  }
+}
+
+/** Whether the action fell back to the embedded browser; each is answered once. */
+export function takeEmbeddedFallback(actionId: string): boolean {
+  return embeddedFallbacks.delete(actionId);
 }
 
 function bindingPath(sessionId: string): string {

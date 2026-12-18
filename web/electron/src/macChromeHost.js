@@ -10,13 +10,11 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { EventEmitter } = require("node:events");
-const { createMacChromeOwners } = require("./macChrome");
+const { CHROME_EXECUTABLE, createMacChromeOwners } = require("./macChrome");
 const { MacChromeTabs } = require("./macChromeTabs");
 const { createMacChromeConsent } = require("./macChromeConsent");
 
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
-// One profile per server for now: the desktop signs in to a server as one user.
-const PROFILE_USER = "default";
 
 /**
  * @param {{ userDataPath: string, showConsentDialog: Function, isServerSender: (event) => boolean,
@@ -68,11 +66,19 @@ function createMacChromeHost({
     return origin;
   }
 
-  const ownerForServer = (server) => owners.get({ server, user: PROFILE_USER });
+  /** The Mac Chrome for one user of a server: each signed-in account has its own profile. */
+  const ownerForServer = (server, user = "local") => owners.get({ server, user });
 
-  /** The Mac Chrome of the sender's server. */
-  function ownerFor(event) {
-    return ownerForServer(serverOf(event));
+  /** The Mac Chrome of the sender's server, for the user its page is signed in as. */
+  function ownerFor(event, user) {
+    return ownerForServer(serverOf(event), user);
+  }
+
+  /** Whether Chrome can run here at all, without launching it. */
+  function available() {
+    if (platform !== "darwin") return { ok: false, reason: "unsupported_platform" };
+    const executable = ownerOptions.executablePath ?? CHROME_EXECUTABLE;
+    return fs.existsSync(executable) ? { ok: true } : { ok: false, reason: "chrome_not_installed" };
   }
 
   /** The running Chrome's connection and its tab ownership, launching Chrome if needed. */
@@ -91,6 +97,7 @@ function createMacChromeHost({
   }
 
   return {
+    available,
     consent,
     deviceId,
     events,

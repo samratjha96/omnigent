@@ -22,7 +22,9 @@ afterEach(async () => {
 
 const ADDRESSES = { "public.example": ["93.184.215.14"], "second.example": ["93.184.215.20"] };
 
-function setup({ consentAnswers = [] } = {}) {
+let nextAction = 1;
+
+function setup({ consentAnswers = [], executablePath, resolveProxy } = {}) {
   const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-"));
   const browsers = [];
   const dialogs = [];
@@ -32,9 +34,12 @@ function setup({ consentAnswers = [] } = {}) {
     isServerSender: (event) => event.trusted === true,
     showConsentDialog: async (options) => {
       dialogs.push(options);
-      return consentAnswers.shift();
+      return consentAnswers.length > 0 ? consentAnswers.shift() : true;
     },
-    ownerOptions: { executablePath: process.execPath, launcher: fakeLauncher(browsers) },
+    ownerOptions: {
+      executablePath: executablePath ?? process.execPath,
+      launcher: fakeLauncher(browsers),
+    },
   });
   hosts.push(host);
   const handlers = new Map();
@@ -42,7 +47,16 @@ function setup({ consentAnswers = [] } = {}) {
   registerMacChromeAgentIpc(host, {
     ipcMain,
     BrowserWindow: { fromWebContents: () => null },
-    resolveHost: async (hostname) => ADDRESSES[hostname] ?? [],
+    resolveHost: async (hostname) => {
+      if (hostname === "slow.example") {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 80);
+        });
+        return ["93.184.215.30"];
+      }
+      return ADDRESSES[hostname] ?? [];
+    },
+    resolveProxy,
   });
   const event = (url = `${SERVER}/c/abc`, trusted = true) => {
     const mainFrame = { url };
@@ -50,8 +64,16 @@ function setup({ consentAnswers = [] } = {}) {
   };
   const invoke = (channel, args, from = event()) => handlers.get(channel)(from, args);
   const agent = (sessionId, op, extra = {}) =>
-    invoke("omnigent:mac-chrome:agent", { sessionId, op, deadlineAt: Date.now() + 5000, ...extra });
-  const allow = (sessionId) => invoke("omnigent:mac-chrome:consent", { sessionId, op: "allow" });
+    invoke("omnigent:mac-chrome:agent", {
+      sessionId,
+      op,
+      actionId: `baction_${nextAction++}`,
+      claimToken: "tok",
+      deadlineAt: Date.now() + 5000,
+      ...extra,
+    });
+  // Only main's dialog allows a session: these tests answer it.
+  const allow = (sessionId) => invoke("omnigent:mac-chrome:consent", { sessionId, op: "ask" });
   return { host, invoke, agent, allow, browsers, dialogs, event, userDataPath };
 }
 
@@ -95,7 +117,7 @@ describe("macChrome agent IPC — who may use it", () => {
     assert.equal(dialogs.length, 1);
     assert.equal(dialogs[0].server, SERVER);
     await consent("revoke");
-    assert.equal(await consent("get"), false);
+    assert.equal(await consent("get"), null, "forgotten, so the next action asks again");
   });
 
   it("refuses malformed session ids", async () => {
@@ -152,7 +174,8 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     assert.equal(capture.params.format, "jpeg");
     assert.equal(capture.params.quality, 80);
     assert.equal(capture.params.clip.width, 1600);
-    assert.equal(capture.params.clip.scale, 1568 / 1600);
+    // CSS pixels: the 2x launch's device pixels are divided out.
+    assert.equal(capture.params.clip.scale, 1568 / 1600 / 2);
   });
 
   it("runs a snapshot's page script, and goes back in history", async () => {
@@ -242,5 +265,199 @@ describe("macChrome agent — actions in the session's own tabs", () => {
       ok: true,
     });
     assert.equal(browsers.length, 2);
+  });
+});
+
+describe("macChrome agent — pop-ups an agent's click opens", () => {
+  const tick = () =>
+    new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+
+  it("holds a pop-up from an agent tab before its first request, so it can't reach the Mac's localhost", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const opener = [...browser.targets.values()].find(
+      (page) => page.url === "https://public.example/",
+    );
+    const decisions = [];
+    const original = browser.decide.bind(browser);
+    browser.decide = (id, method, params, sessionId) => {
+      decisions.push(method);
+      return original(id, method, params, sessionId);
+    };
+    for (const url of ["http://127.0.0.1:8080/form-post", "http://localhost:3000/link-blank"]) {
+      browser.openPopup(opener.targetId, url);
+      // oxlint-disable-next-line no-await-in-loop -- one pop-up at a time
+      await tick();
+    }
+    assert.deepEqual(browser.unguardedRequests, []);
+    assert.deepEqual(decisions, ["Fetch.failRequest", "Fetch.failRequest"]);
+  });
+
+  it("lets a public pop-up from an agent tab load once guarded, and makes it the session's", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const opener = [...browser.targets.values()].find(
+      (page) => page.url === "https://public.example/",
+    );
+    const popup = browser.openPopup(opener.targetId, "https://second.example/");
+    await tick();
+    assert.deepEqual(browser.unguardedRequests, []);
+    assert.equal(popup.url, "https://second.example/");
+    const listed = await agent("s1", "tabs", { params: { action: "list" } });
+    assert.ok(listed.data.tabs.some((tab) => tab.tab_id === popup.targetId));
+  });
+
+  it("resumes at once a page no agent tab opened", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const page = browser.openPopup(undefined, "https://second.example/");
+    await tick();
+    assert.equal(page.paused, false);
+    assert.equal(page.url, "https://second.example/");
+  });
+});
+
+describe("macChrome agent — time limits and refusals", () => {
+  it("refuses an action whose time is already up, sending Chrome nothing", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const navigations = () => browsers[0].sent.filter((m) => m.method === "Page.navigate").length;
+    const late = await agent("s1", "navigate", {
+      url: "https://second.example/",
+      deadlineAt: Date.now() - 1,
+    });
+    assert.deepEqual(late, {
+      ok: false,
+      error: "the browser action ran out of time before it could start; nothing was done",
+    });
+    assert.equal(navigations(), 1);
+  });
+
+  it("stops before navigating when the policy check outlasts the action", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const navigations = () => browsers[0].sent.filter((m) => m.method === "Page.navigate").length;
+    // second.example's lookup isn't cached yet; the deadline passes while it runs.
+    const result = await agent("s1", "navigate", {
+      url: "https://slow.example/",
+      deadlineAt: Date.now() + 30,
+    });
+    assert.equal(result.ok, false);
+    assert.equal(navigations(), 1);
+  });
+
+  it("refuses data: and blob: pages", async () => {
+    const { agent, allow } = setup();
+    await allow("s1");
+    for (const url of [
+      "data:text/html,<script>alert(1)</script>",
+      "blob:https://public.example/x",
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one refusal per case
+      const result = await agent("s1", "navigate", { url });
+      assert.equal(result.ok, false, url);
+      assert.match(result.error, /only http and https/, url);
+    }
+  });
+
+  it("opens and selects the tab it names, even when the viewer shows another", async () => {
+    const { agent, allow, host, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const { tabs } = await host.tabsFor(host.ownerForServer(SERVER), SERVER);
+    const shown = (await agent("s1", "tabs", { params: { action: "list" } })).data.current_tab_id;
+    tabs.setShownTab("s1", shown);
+    const opened = await agent("s1", "tabs", {
+      params: { action: "new", url: "https://second.example/" },
+    });
+    const page = browsers[0].targets.get(opened.data.tab_id);
+    assert.equal(page.url, "https://second.example/");
+    assert.equal(browsers[0].targets.get(shown).url, "https://public.example/");
+    assert.equal(
+      await tabs.agentTab("s1"),
+      opened.data.tab_id,
+      "the viewer follows the agent's tab",
+    );
+    await agent("s1", "tabs", { params: { action: "select", tab_id: shown } });
+    assert.equal(await tabs.agentTab("s1"), shown);
+  });
+});
+
+describe("macChrome agent IPC — leases, users and availability", () => {
+  it("has no renderer path that allows a session", async () => {
+    const { invoke, dialogs } = setup();
+    await assert.rejects(
+      invoke("omnigent:mac-chrome:consent", { sessionId: "s1", op: "allow" }),
+      /Unknown consent operation/,
+    );
+    assert.equal(await invoke("omnigent:mac-chrome:consent", { sessionId: "s1", op: "get" }), null);
+    assert.equal(dialogs.length, 0);
+  });
+
+  it("runs only an action carrying the server's claim, and each only once", async () => {
+    const { agent, allow } = setup();
+    await allow("s1");
+    const unclaimed = await agent("s1", "navigate", {
+      url: "https://public.example/",
+      claimToken: undefined,
+    });
+    assert.match(unclaimed.error, /needs the server's claim/);
+    const first = await agent("s1", "navigate", {
+      url: "https://public.example/",
+      actionId: "baction_once",
+    });
+    assert.deepEqual(first, { ok: true });
+    const again = await agent("s1", "navigate", {
+      url: "https://public.example/",
+      actionId: "baction_once",
+    });
+    assert.deepEqual(again, { ok: false, error: "that browser action already ran" });
+  });
+
+  it("says Chrome can't run here, so the relay uses the embedded browser", async () => {
+    const { agent, allow, invoke } = setup({ executablePath: "/nonexistent/Google Chrome" });
+    assert.deepEqual(await invoke("omnigent:mac-chrome:available", {}), {
+      ok: false,
+      reason: "chrome_not_installed",
+    });
+    await allow("s1");
+    const result = await agent("s1", "navigate", { url: "https://public.example/" });
+    assert.equal(result.ok, false);
+    assert.equal(result.unavailable, true);
+  });
+
+  it("keeps each of a server's users in their own Chrome profile", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await allow("s2");
+    await agent("s1", "navigate", { url: "https://public.example/", userId: "ada@example.com" });
+    await agent("s2", "navigate", { url: "https://public.example/", userId: "bob@example.com" });
+    assert.equal(browsers.length, 2);
+  });
+
+  it("tells the viewer when it blocked a request in an agent's tab", async () => {
+    const { agent, allow, browsers, host } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const blocked = new Promise((resolve) => {
+      host.events.once("agent-tab-blocked", resolve);
+    });
+    const [browser] = browsers;
+    const page = [...browser.targets.values()].find((p) => p.url === "https://public.example/");
+    await browser.request(page.targetId, "http://192.168.1.1/admin");
+    const event = await blocked;
+    assert.equal(event.server, SERVER);
+    assert.equal(event.sessionId, "s1");
+    assert.equal(event.url, "http://192.168.1.1/admin");
   });
 });

@@ -25,6 +25,11 @@ class FakeCdpBrowser {
     });
     this.failChildCommand = null;
     this.closed = false;
+    // Browser-level auto-attach: new pages start paused, attached on a session of their own.
+    this.autoAttach = null;
+    // Requests a page sent while nothing held it (no Fetch on any of its sessions).
+    this.unguardedRequests = [];
+    this.fetchSessions = new Set();
     this.addPage("about:blank");
   }
 
@@ -52,7 +57,30 @@ class FakeCdpBrowser {
     for (const listener of this.messageListeners) listener(text);
   }
 
-  addPage(url, openerId) {
+  /** A page an existing tab (`openerId`) opens, e.g. a target=_blank link, headed for `url`. */
+  openPopup(openerId, url = "about:blank") {
+    const page = this.addPage("about:blank", openerId, { pendingUrl: url });
+    if (!page.paused) void this.startPending(page);
+    return page;
+  }
+
+  // A resumed page sends its first request: held when a session of it has Fetch on.
+  startPending(page) {
+    const url = page.pendingUrl;
+    page.pendingUrl = null;
+    if (!url || url === "about:blank") return Promise.resolve();
+    const held = this.pageSessions(page.targetId).some((sid) => this.fetchSessions.has(sid));
+    if (!held) {
+      this.unguardedRequests.push(url);
+      this.navigateTo(page, url);
+      return Promise.resolve();
+    }
+    return this.request(page.targetId, url).then((decision) => {
+      if (decision.method === "Fetch.continueRequest") this.navigateTo(page, url);
+    });
+  }
+
+  addPage(url, openerId, { pendingUrl = null } = {}) {
     const targetId = `T${String(this.nextTarget++).padStart(31, "0")}`;
     const page = {
       targetId,
@@ -60,6 +88,8 @@ class FakeCdpBrowser {
       url,
       title: url === "about:blank" ? "" : this.titleFor(url),
       openerId,
+      pendingUrl,
+      paused: false,
       frameId: `F${targetId}`,
       loaderId: `L${this.nextLoader++}`,
       history: [{ id: 1, url, title: "" }],
@@ -68,6 +98,15 @@ class FakeCdpBrowser {
     this.targets.set(targetId, page);
     if (this.discover)
       this.emit({ method: "Target.targetCreated", params: { targetInfo: this.info(page) } });
+    if (this.autoAttach) {
+      const sid = `A${this.nextSession++}`;
+      this.sessions.set(sid, { targetId, auto: true });
+      page.paused = this.autoAttach.waitForDebuggerOnStart === true;
+      this.emit({
+        method: "Target.attachedToTarget",
+        params: { sessionId: sid, targetInfo: this.info(page), waitingForDebugger: page.paused },
+      });
+    }
     return page;
   }
 
@@ -144,21 +183,22 @@ class FakeCdpBrowser {
   }
 
   /** A child frame or worker auto-attached to the page, paused until resumed. */
-  attachChild(targetId, childSessionId) {
-    this.sessions.set(childSessionId, { targetId, child: true });
+  attachChild(targetId, childSessionId, type = "iframe") {
+    this.sessions.set(childSessionId, { targetId, child: true, type, resumed: false, waiting: [] });
     this.emitToPage(targetId, "Target.attachedToTarget", {
       sessionId: childSessionId,
-      targetInfo: { targetId: `${targetId}-child`, type: "iframe" },
+      targetInfo: { targetId: `${childSessionId}-target`, type },
       waitingForDebugger: true,
     });
   }
 
-  webSocket(targetId, url) {
-    this.emitToPage(targetId, "Network.webSocketCreated", { requestId: "WS1", url });
+  detachChild(targetId, childSessionId) {
+    this.sessions.delete(childSessionId);
+    this.emitToPage(targetId, "Target.detachedFromTarget", { sessionId: childSessionId });
   }
 
-  openPopup(openerId, url = "about:blank") {
-    return this.addPage(url, openerId);
+  webSocket(targetId, url) {
+    this.emitToPage(targetId, "Network.webSocketCreated", { requestId: "WS1", url });
   }
 
   handle(message) {
@@ -194,10 +234,22 @@ class FakeCdpBrowser {
           return this.error(id, "No target with given id found");
         const sid = `S${this.nextSession++}`;
         this.sessions.set(sid, { targetId: params.targetId });
+        // As Chrome does, with auto-attach on, every flattened attach is announced to the browser too.
+        if (this.autoAttach) {
+          const page = this.targets.get(params.targetId);
+          this.emit({
+            method: "Target.attachedToTarget",
+            params: { sessionId: sid, targetInfo: this.info(page), waitingForDebugger: false },
+          });
+        }
         return this.reply(id, { sessionId: sid });
       }
       case "Target.detachFromTarget":
         this.sessions.delete(params.sessionId);
+        this.fetchSessions.delete(params.sessionId);
+        return this.reply(id, {});
+      case "Target.setAutoAttach":
+        this.autoAttach = params.autoAttach ? params : null;
         return this.reply(id, {});
       case "Browser.close":
         this.reply(id, {});
@@ -220,10 +272,32 @@ class FakeCdpBrowser {
     const page = this.targets.get(session.targetId);
     if (session.child) {
       if (this.failChildCommand === method) return this.error(id, `${method} refused`, sessionId);
+      // Chrome has no Fetch domain on a dedicated worker.
+      if (method === "Fetch.enable" && session.type === "worker") {
+        return this.error(id, "'Fetch.enable' wasn't found", sessionId);
+      }
+      // A new service worker answers nothing until it is resumed.
+      if (session.type === "service_worker" && !session.resumed) {
+        if (method !== "Runtime.runIfWaitingForDebugger") {
+          session.waiting.push([id, sessionId]);
+          return undefined;
+        }
+        session.resumed = true;
+        for (const [waitingId, waitingSession] of session.waiting.splice(0)) {
+          this.reply(waitingId, {}, waitingSession);
+        }
+        return this.reply(id, {}, sessionId);
+      }
       if (method === "Fetch.continueRequest" || method === "Fetch.failRequest") {
         return this.decide(id, method, params, sessionId);
       }
       return this.reply(id, {}, sessionId);
+    }
+    if (method === "Fetch.enable") this.fetchSessions.add(sessionId);
+    if (method === "Runtime.runIfWaitingForDebugger" && page.paused) {
+      page.paused = false;
+      this.reply(id, {}, sessionId);
+      return this.startPending(page);
     }
     switch (method) {
       case "Page.getFrameTree":
@@ -262,6 +336,9 @@ class FakeCdpBrowser {
       case "Page.captureScreenshot":
         return this.reply(id, { data: Buffer.from("jpeg").toString("base64") }, sessionId);
       case "Runtime.evaluate": {
+        if (params.expression === "devicePixelRatio") {
+          return this.reply(id, { result: { type: "number", value: this.dpr ?? 2 } }, sessionId);
+        }
         if (params.expression === "document.title") {
           return this.reply(id, { result: { type: "string", value: page.title } }, sessionId);
         }

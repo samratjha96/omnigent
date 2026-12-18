@@ -6679,7 +6679,17 @@ function registerIpc() {
       isServerSender: isPinnedOriginSender,
       log: macChromeLog,
     });
-    registerMacChromeAgentIpc(macChromeHost, { ipcMain, BrowserWindow, log: macChromeLog });
+    registerMacChromeAgentIpc(macChromeHost, {
+      ipcMain,
+      BrowserWindow,
+      // Chromium's own resolver and proxy settings, as the Mac's Chrome sees the network.
+      resolveHost: async (hostname) => {
+        const { endpoints } = await session.defaultSession.resolveHost(hostname);
+        return endpoints.map((endpoint) => endpoint.address);
+      },
+      resolveProxy: (url) => session.defaultSession.resolveProxy(url),
+      log: macChromeLog,
+    });
   }
   registerBrowserIpc({
     ipcMain,

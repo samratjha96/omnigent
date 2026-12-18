@@ -1,4 +1,4 @@
-import { runsOnThisMacChrome } from "@/lib/macChrome";
+import { runsOnThisMacChrome, takeEmbeddedFallback } from "@/lib/macChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -107,7 +107,7 @@ import {
   supportsBrowser,
   updateBridge,
 } from "@/lib/nativeBridge";
-import { onBrowserActionRequest } from "@/lib/browserActionBus";
+import { onBrowserActionRequest, onBrowserActionSettled } from "@/lib/browserActionBus";
 import { readAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { shouldQueueSend } from "@/lib/messageQueue";
 import { onInAppLinkOpen } from "@/lib/openLinkInApp";
@@ -2691,13 +2691,20 @@ function AppShellImpl() {
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
       // The Mac's Chrome runs it, so the embedded Browser has nothing to show.
-      if (runsOnThisMacChrome(evt)) return;
+      if (runsOnThisMacChrome(evt, sourceConversationId)) return;
       // The agent navigates its current tab (browser_tabs).
+      surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
+    });
+    // One the Mac's Chrome was to run but the embedded browser did (a "Don't Allow") shows here after all.
+    const unsubscribeFallback = onBrowserActionSettled((evt, sourceConversationId) => {
+      if (evt.action !== "navigate" || !sourceConversationId) return;
+      if (!takeEmbeddedFallback(evt.actionId)) return;
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
     return () => {
       unsubscribeLink();
       unsubscribeAction();
+      unsubscribeFallback();
     };
   }, [conversationId, handleRightRailTabChange, setRightPanelOpenAnimated, revealTabsSidebar]);
   // An agent opening or selecting a tab (browser_tabs) surfaces the pane.

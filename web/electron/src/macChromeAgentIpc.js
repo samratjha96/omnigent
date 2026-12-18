@@ -1,13 +1,22 @@
 "use strict";
 
 // The renderer's IPC for agent actions on the desktop's Mac Chrome: this
-// device's id, the session's consent, and the actions themselves. The relay
-// (useBrowserAgentRelay.ts) claims an action for this device before calling.
+// device's id, whether Chrome can run here, the session's consent, and the
+// actions themselves. Only main's native dialog can allow a session; each
+// action must carry the server's claim for it and still have time left.
 
-const { createMacChromeAgent } = require("./macChromeAgent");
+const { createMacChromeAgent, EXPIRED_ERROR } = require("./macChromeAgent");
 
-const DEFAULT_ACTION_MS = 28000;
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+const TOKEN_RE = /^[A-Za-z0-9._~:-]{1,256}$/;
+const USER_ID_MAX = 256;
+const MAX_RUN_ACTIONS = 512;
+// Errors meaning this Mac can't run Chrome at all, so the relay uses the embedded browser instead.
+const UNAVAILABLE_REASONS = new Set([
+  "chrome_not_installed",
+  "unsupported_platform",
+  "unsafe_path",
+]);
 
 function sessionIdOf(args) {
   const sessionId = args?.sessionId;
@@ -17,22 +26,56 @@ function sessionIdOf(args) {
   return sessionId;
 }
 
-function registerMacChromeAgentIpc(host, { ipcMain, BrowserWindow, resolveHost, log = () => {} }) {
+function userIdOf(args) {
+  const userId = args?.userId;
+  return typeof userId === "string" && userId && userId.length <= USER_ID_MAX ? userId : "local";
+}
+
+function registerMacChromeAgentIpc(
+  host,
+  { ipcMain, BrowserWindow, resolveHost, resolveProxy, log = () => {} },
+) {
   const agents = new WeakMap();
+  // Actions already run, by server, session and action: a claim is spent once.
+  const ranActions = new Set();
 
   async function agentFor(owner, server) {
     const { connection, tabs } = await host.tabsFor(owner, server);
     let agent = agents.get(connection);
     if (!agent) {
-      agent = createMacChromeAgent(connection, tabs, { resolveHost, log });
+      agent = createMacChromeAgent(connection, tabs, {
+        resolveHost,
+        resolveProxy,
+        // The viewer says why a page in an agent's tab didn't load.
+        onBlocked: (blocked) =>
+          host.events.emit("agent-tab-blocked", {
+            server,
+            sessionId: tabs.ownerOf(blocked.targetId),
+            ...blocked,
+          }),
+        log,
+      });
       agents.set(connection, agent);
     }
     return agent;
   }
 
+  function spend(server, sessionId, actionId) {
+    const key = `${server}|${sessionId}|${actionId}`;
+    if (ranActions.has(key)) return false;
+    ranActions.add(key);
+    if (ranActions.size > MAX_RUN_ACTIONS) ranActions.delete(ranActions.values().next().value);
+    return true;
+  }
+
   ipcMain.handle("omnigent:mac-chrome:device-id", (event) => {
     host.serverOf(event);
     return host.deviceId();
+  });
+
+  ipcMain.handle("omnigent:mac-chrome:available", (event) => {
+    host.serverOf(event);
+    return host.available();
   });
 
   ipcMain.handle("omnigent:mac-chrome:consent", async (event, args) => {
@@ -41,14 +84,14 @@ function registerMacChromeAgentIpc(host, { ipcMain, BrowserWindow, resolveHost, 
     switch (args?.op) {
       case "get":
         return host.consent.get(server, sessionId) ?? null;
+      // Allowing is only ever the user's answer to main's own dialog; `again` re-asks after a no.
       case "ask":
         return host.consent.ask(server, sessionId, {
           window: BrowserWindow.fromWebContents(event.sender) ?? undefined,
           sessionTitle:
             typeof args.sessionTitle === "string" ? args.sessionTitle.slice(0, 120) : undefined,
+          again: args.again === true,
         });
-      case "allow":
-        return host.consent.set(server, sessionId, true);
       case "revoke":
         return host.consent.revoke(server, sessionId);
       default:
@@ -64,25 +107,42 @@ function registerMacChromeAgentIpc(host, { ipcMain, BrowserWindow, resolveHost, 
       if (host.consent.get(server, sessionId) !== true) {
         return { ok: false, error: "this session's agent may not use your Mac's Chrome" };
       }
-      const deadlineAt = Number.isFinite(args?.deadlineAt)
-        ? args.deadlineAt
-        : Date.now() + DEFAULT_ACTION_MS;
-      const owner = host.ownerForServer(server);
+      // Only an action the server leased to this device for the session runs, and only once.
+      const { actionId, claimToken } = args ?? {};
+      if (
+        typeof actionId !== "string" ||
+        !TOKEN_RE.test(actionId) ||
+        typeof claimToken !== "string" ||
+        !TOKEN_RE.test(claimToken)
+      ) {
+        return {
+          ok: false,
+          error: "an action needs the server's claim to run on the Mac's Chrome",
+        };
+      }
+      const deadlineAt = Number(args.deadlineAt);
+      if (!Number.isFinite(deadlineAt) || Date.now() >= deadlineAt) {
+        return { ok: false, error: EXPIRED_ERROR };
+      }
+      if (!spend(server, sessionId, `${actionId}|${args.op}|${args.step ?? 0}`)) {
+        return { ok: false, error: "that browser action already ran" };
+      }
+      const owner = host.ownerFor(event, userIdOf(args));
       owner.touch();
       const agent = await agentFor(owner, server);
-      switch (args?.op) {
+      switch (args.op) {
         case "navigate":
           return await agent.navigate(sessionId, String(args.url ?? ""), { deadlineAt });
         case "screenshot":
-          return await agent.screenshot(sessionId);
+          return await agent.screenshot(sessionId, { deadlineAt });
         case "perform":
           return await agent.perform(sessionId, String(args.action ?? ""), args.params ?? {}, {
             deadlineAt,
           });
         case "tabs":
-          return await agent.tabs(sessionId, args.params ?? {}, deadlineAt);
+          return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt });
         default:
-          return { ok: false, error: `Unknown Mac Chrome operation ${String(args?.op)}` };
+          return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
       }
     } catch (error) {
       // The user's sign-in window is never the agent's: it waits until the window closes.
@@ -92,6 +152,9 @@ function registerMacChromeAgentIpc(host, { ipcMain, BrowserWindow, resolveHost, 
           error:
             "the user is signing in to their Mac's Chrome; try again once they close its window",
         };
+      }
+      if (UNAVAILABLE_REASONS.has(error?.reason)) {
+        return { ok: false, error: error.message, unavailable: true };
       }
       return { ok: false, error: error?.message ?? String(error) };
     }

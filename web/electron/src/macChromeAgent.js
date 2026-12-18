@@ -51,7 +51,8 @@ class MacChromePageContents extends EventEmitter {
     this.mainFrameId = frameTree?.frame?.id ?? null;
     this.loaderId = frameTree?.frame?.loaderId ?? null;
     this.url = frameTree?.frame?.url ?? this.url;
-    await this.refreshTitle();
+    // Not awaited: a pop-up held paused for its guard runs no script until it resumes.
+    void this.refreshTitle();
   }
 
   onEvent(method, params) {
@@ -144,11 +145,36 @@ class MacChromePageContents extends EventEmitter {
   }
 }
 
+/** Why an action that ran out of time stopped; nothing after the check was done. */
+const EXPIRED_ERROR = "the browser action ran out of time before it could start; nothing was done";
+const LATE_ERROR = "the browser action ran out of time; it stopped before going on";
+
+class ExpiredError extends Error {}
+
+/** Throw once the action's time is up, before its next side effect. */
+function live(deadlineAt, message = LATE_ERROR) {
+  if (Date.now() >= deadlineAt) throw new ExpiredError(message);
+}
+
+// Agents open web pages only: a data: or blob: document is a code channel the policy refuses.
+function agentNavigationRefusal(url) {
+  if (url === "about:blank") return null;
+  let protocol;
+  try {
+    protocol = new URL(url).protocol;
+  } catch {
+    return "navigation blocked: that isn't a URL";
+  }
+  return protocol === "http:" || protocol === "https:"
+    ? null
+    : `navigation blocked: agents may open only http and https pages, not ${protocol} ones`;
+}
+
 /** One agent tab: its page contents, watch and the registry methods agentBrowserActions.js calls. */
-async function openAgentTab(connection, targetId, { resolveHost, log }) {
-  const page = await connection.attachToTarget(targetId);
+async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log }) {
+  const targetId = page.targetId;
   const contents = new MacChromePageContents(page);
-  const watch = new MacChromeWatch(page, { resolveHost, log });
+  const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
   try {
     await watch.start();
     await contents.init();
@@ -160,12 +186,15 @@ async function openAgentTab(connection, targetId, { resolveHost, log }) {
     checkAgentNavigation: (_conversationId, url) => watch.verdictFor(url),
     async agentNavigateHistory(_conversationId, action, { deadlineAt }) {
       if (action === "reload") {
+        live(deadlineAt);
         await page.sendCommand("Page.reload");
       } else {
         const history = await page.sendCommand("Page.getNavigationHistory");
         const entry = history.entries?.[history.currentIndex + (action === "go_back" ? -1 : 1)];
-        if (!entry)
+        if (!entry) {
           return { ok: false, error: `there's no page to ${action.replace("_", " ")} to` };
+        }
+        live(deadlineAt);
         await page.sendCommand("Page.navigateToHistoryEntry", { entryId: entry.id });
       }
       await contents.settled(deadlineAt, { atLeastMs: NAVIGATION_START_MS });
@@ -180,29 +209,92 @@ async function openAgentTab(connection, targetId, { resolveHost, log }) {
  * tabs (macChromeTabs.js), shaped like the desktop bridge's results so the
  * renderer's relay reads them unchanged.
  */
-function createMacChromeAgent(connection, tabs, { resolveHost, log = () => {} } = {}) {
+function createMacChromeAgent(
+  connection,
+  tabs,
+  { resolveHost, resolveProxy, onBlocked, log = () => {} } = {},
+) {
   const open = new Map();
+  const guardOptions = { resolveHost, resolveProxy, onBlocked, log };
   tabs.on("reset", () => open.clear());
+
+  function remember(targetId, pending) {
+    open.set(targetId, pending);
+    pending.then(
+      (tab) => tab.page.once("detach", () => open.delete(targetId)),
+      () => open.delete(targetId),
+    );
+    return pending;
+  }
+
+  // A tab, or one of its frames or workers, the agent acts in: what it opens is the agent's too.
+  async function isAgentOpener(targetId) {
+    if (!targetId) return false;
+    if (open.has(targetId)) return true;
+    const tabsNow = await Promise.allSettled([...open.values()]);
+    return tabsNow.some((t) => t.status === "fulfilled" && t.value.watch.hasChildTarget(targetId));
+  }
+
+  // Every new page starts paused (browser-level auto-attach): a pop-up an agent tab opened is
+  // guarded before its first request, so a click can't send it to the Mac's localhost.
+  async function onPageAttached({ sessionId, targetInfo, waitingForDebugger }) {
+    // Only a new page is held paused. Chrome also announces every session attachToTarget makes
+    // (the agent's, the viewer's) here, and those must be left alone.
+    if (targetInfo?.type !== "page" || !waitingForDebugger) return;
+    if (!(await isAgentOpener(targetInfo.openerId))) {
+      await connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId }).catch(() => {});
+      await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+      return;
+    }
+    let page;
+    try {
+      page = connection.adoptSession(sessionId, targetInfo.targetId);
+      await remember(targetInfo.targetId, guardAgentPage(page, guardOptions));
+      if (waitingForDebugger) await page.sendCommand("Runtime.runIfWaitingForDebugger");
+    } catch (error) {
+      // Fail closed: a pop-up that couldn't be held never runs.
+      log(`Mac Chrome closed an agent pop-up it couldn't guard: ${error.message}`);
+      await connection
+        .send("Target.closeTarget", { targetId: targetInfo.targetId })
+        .catch(() => {});
+    }
+  }
+
+  connection.on("event", (method, params, sessionId) => {
+    if (!sessionId && method === "Target.attachedToTarget") void onPageAttached(params);
+  });
+  const ready = connection.send("Target.setAutoAttach", {
+    autoAttach: true,
+    waitForDebuggerOnStart: true,
+    flatten: true,
+    filter: [{ type: "page", exclude: false }, { exclude: true }],
+  });
+
+  async function tabFor(targetId) {
+    await ready;
+    let pending = open.get(targetId);
+    if (!pending) {
+      pending = remember(
+        targetId,
+        connection.attachToTarget(targetId).then((page) => guardAgentPage(page, guardOptions)),
+      );
+    }
+    return pending;
+  }
 
   async function agentTab(sessionId) {
     const targetId = await tabs.agentTab(sessionId);
-    let pending = open.get(targetId);
-    if (!pending) {
-      pending = openAgentTab(connection, targetId, { resolveHost, log });
-      open.set(targetId, pending);
-      pending.then(
-        (tab) => tab.page.once("detach", () => open.delete(targetId)),
-        () => open.delete(targetId),
-      );
-    }
-    const tab = await pending;
+    const tab = await tabFor(targetId);
     tabs.markUsed(sessionId, targetId);
     return tab;
   }
 
   async function navigateTab(tab, url, deadlineAt) {
+    const refusal = agentNavigationRefusal(url);
+    if (refusal) return { ok: false, error: refusal };
     const verdict = await tab.watch.verdictFor(url);
     if (!verdict.ok) return { ok: false, error: verdict.error };
+    live(deadlineAt);
     const answer = await tab.page.sendCommand("Page.navigate", { url });
     if (answer.errorText) {
       return { ok: false, error: `navigation failed: ${answer.errorText}` };
@@ -213,19 +305,28 @@ function createMacChromeAgent(connection, tabs, { resolveHost, log = () => {} } 
     return { ok: true };
   }
 
-  async function screenshot(tab) {
+  async function screenshot(tab, deadlineAt) {
     const metrics = await tab.page.sendCommand("Page.getLayoutMetrics");
     const viewport = metrics.cssVisualViewport ?? metrics.cssLayoutViewport ?? {};
     const width = viewport.clientWidth || 1280;
     const height = viewport.clientHeight || 800;
+    const dpr =
+      Number(await tab.contents.executeJavaScript("devicePixelRatio").catch(() => 1)) || 1;
     // CSS size, capped at the long side models read best: a 2x Chrome would send four times the bytes.
-    const scale = Math.min(1, SCREENSHOT_MAX_SIDE / Math.max(width, height));
+    const scale = Math.min(1, SCREENSHOT_MAX_SIDE / Math.max(width, height)) / dpr;
+    live(deadlineAt);
     const shot = await tab.page.sendCommand("Page.captureScreenshot", {
       format: "jpeg",
       quality: SCREENSHOT_QUALITY,
       clip: { x: viewport.pageX ?? 0, y: viewport.pageY ?? 0, width, height, scale },
     });
     return { ok: true, dataUrl: `data:image/jpeg;base64,${shot.data}` };
+  }
+
+  // The agent's pick is the session's shown tab too, so the viewer and later actions follow it.
+  function choose(sessionId, targetId) {
+    tabs.setShownTab(sessionId, targetId);
+    tabs.markUsed(sessionId, targetId);
   }
 
   async function manageTabs(sessionId, args, deadlineAt) {
@@ -247,14 +348,17 @@ function createMacChromeAgent(connection, tabs, { resolveHost, log = () => {} } 
       case "new": {
         const url = typeof args.url === "string" && args.url ? args.url : null;
         if (url) {
-          const tab = await agentTab(sessionId);
-          const verdict = await tab.watch.verdictFor(url);
+          const refusal = agentNavigationRefusal(url);
+          if (refusal) return { ok: false, error: refusal };
+          const verdict = await (await agentTab(sessionId)).watch.verdictFor(url);
           if (!verdict.ok) return { ok: false, error: verdict.error };
         }
+        live(deadlineAt);
         const targetId = await tabs.openTab(sessionId);
-        tabs.markUsed(sessionId, targetId);
+        choose(sessionId, targetId);
         if (url) {
-          const navigated = await navigateTab(await agentTab(sessionId), url, deadlineAt);
+          // The new tab itself, whatever the session showed before.
+          const navigated = await navigateTab(await tabFor(targetId), url, deadlineAt);
           if (!navigated.ok) return navigated;
         }
         return { ok: true, data: { tab_id: targetId, ...(url ? { url } : {}) } };
@@ -262,15 +366,19 @@ function createMacChromeAgent(connection, tabs, { resolveHost, log = () => {} } 
       case "select": {
         const tabId = typeof args.tab_id === "string" ? args.tab_id : null;
         if (!tabId) return { ok: false, error: "tab_id is required to select a tab" };
-        if (tabs.ownerOf(tabId) !== sessionId)
+        if (tabs.ownerOf(tabId) !== sessionId) {
           return { ok: false, error: `there's no tab ${tabId}` };
-        tabs.markUsed(sessionId, tabId);
+        }
+        live(deadlineAt);
+        choose(sessionId, tabId);
         return { ok: true, data: { tab_id: tabId } };
       }
       case "close": {
         const tabId = typeof args.tab_id === "string" ? args.tab_id : current;
-        if (tabs.ownerOf(tabId) !== sessionId)
+        if (tabs.ownerOf(tabId) !== sessionId) {
           return { ok: false, error: `there's no tab ${tabId}` };
+        }
+        live(deadlineAt);
         await tabs.closeTab(sessionId, tabId);
         return {
           ok: true,
@@ -282,22 +390,37 @@ function createMacChromeAgent(connection, tabs, { resolveHost, log = () => {} } 
     }
   }
 
+  // Each operation starts only while the action still has time, and stops at its next step after.
+  const timed =
+    (fn) =>
+    async (...args) => {
+      const { deadlineAt } = args.at(-1) ?? {};
+      try {
+        live(deadlineAt, EXPIRED_ERROR);
+        return await fn(...args);
+      } catch (error) {
+        if (error instanceof ExpiredError) return { ok: false, error: error.message };
+        throw error;
+      }
+    };
+
   return {
-    async navigate(sessionId, url, { deadlineAt }) {
-      return navigateTab(await agentTab(sessionId), url, deadlineAt);
-    },
-    async screenshot(sessionId) {
+    navigate: timed(async (sessionId, url, { deadlineAt }) =>
+      navigateTab(await agentTab(sessionId), url, deadlineAt),
+    ),
+    screenshot: timed(async (sessionId, { deadlineAt }) => {
       const tab = await agentTab(sessionId);
       const refused = tab.watch.documentError();
       if (refused) return { ok: false, error: refused };
-      return screenshot(tab);
-    },
-    async perform(sessionId, action, params, { deadlineAt }) {
+      return screenshot(tab, deadlineAt);
+    }),
+    perform: timed(async (sessionId, action, params, { deadlineAt }) => {
       const tab = await agentTab(sessionId);
       if (!NAVIGATING_ACTIONS.has(action)) {
         const refused = tab.watch.documentError();
         if (refused) return { ok: false, error: refused };
       }
+      live(deadlineAt);
       const agent = await performAgentBrowserAction(
         tab.registry,
         tab.entry,
@@ -314,9 +437,9 @@ function createMacChromeAgent(connection, tabs, { resolveHost, log = () => {} } 
         false,
       );
       return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
-    },
-    tabs: manageTabs,
+    }),
+    tabs: timed((sessionId, args, { deadlineAt }) => manageTabs(sessionId, args, deadlineAt)),
   };
 }
 
-module.exports = { MacChromePageContents, createMacChromeAgent };
+module.exports = { EXPIRED_ERROR, MacChromePageContents, createMacChromeAgent };
