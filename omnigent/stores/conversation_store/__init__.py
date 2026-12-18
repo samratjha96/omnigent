@@ -16,6 +16,9 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.server_owned_labels import (
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY as CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
+)
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -450,6 +453,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     ROLE_LAUNCH_WITHDRAWN_LABEL_KEY,
+    # A fork is a new session; its owner binds it to a device separately.
+    CHROME_BROWSER_DESKTOP_DEVICE_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.

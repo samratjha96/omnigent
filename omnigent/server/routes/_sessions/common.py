@@ -492,6 +492,22 @@ _browser_action_claims: dict[str, str] = {}
 _browser_action_claim_events: dict[str, asyncio.Event] = {}
 
 
+@dataclass
+class _BrowserMacChromeAction:
+    """An action the session owner's Mac Chrome may run, from the session's own runner."""
+
+    # The session's binding when the action was issued; ``None`` when it had none.
+    bound_device: str | None
+    # Set once embedded claims may compete: the head start ran out, the bound device
+    # claimed or was refused, or there is no bound device to wait for.
+    head_start_over: asyncio.Event
+    head_start_ends_at: float
+
+
+# custom-lint: disable-next=workspace-scoped-cache -- server-minted action_id
+_browser_action_mac_chrome: dict[str, _BrowserMacChromeAction] = {}
+
+
 # The Electron relay claims before doing browser work, so this only budgets
 # event delivery plus the claim round-trip. Keep it short enough that a generic
 # stream subscriber cannot recreate the old 30-second no-renderer stall.
@@ -499,6 +515,11 @@ _BROWSER_ACTION_CLAIM_GRACE_S = 2.0
 
 
 _BROWSER_ACTION_AWAIT_S = 30.0
+
+
+# How long an embedded claim on a bound, eligible action waits for the bound device's
+# ``mac_chrome`` claim before competing for it; well under the claim grace above.
+_BROWSER_ACTION_MAC_CHROME_HEAD_START_S = 0.75
 
 
 _BROWSER_ACTION_NO_RENDERER_RESULT: dict[str, Any] = {"error": "no browser renderer is connected"}
@@ -1207,6 +1228,7 @@ __all__ = [
     "_APPROVAL_TYPE",
     "_BROWSER_ACTION_AWAIT_S",
     "_BROWSER_ACTION_CLAIM_GRACE_S",
+    "_BROWSER_ACTION_MAC_CHROME_HEAD_START_S",
     "_BROWSER_ACTION_NO_RENDERER_RESULT",
     "_BROWSER_ACTION_TIMEOUT_RESULT",
     "_CHILD_PREVIEW_LIMIT",
@@ -1356,6 +1378,7 @@ __all__ = [
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",
+    "_BrowserMacChromeAction",
     "_MirroredToolCall",
     "_PendingPolicyAskWrites",
     "_RelayHandle",
@@ -1363,6 +1386,7 @@ __all__ = [
     "_RunnerStatusProbeBackoff",
     "_browser_action_claim_events",
     "_browser_action_claims",
+    "_browser_action_mac_chrome",
     "_browser_action_owners",
     "_browser_action_registry",
     "_catalog_prefetch_tasks",
