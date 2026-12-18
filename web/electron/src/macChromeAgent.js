@@ -7,17 +7,20 @@
 // held to the agent navigation policy by a MacChromeWatch.
 
 const { EventEmitter } = require("node:events");
-const { performAgentBrowserAction } = require("./agentBrowserActions");
+const { HISTORY_ACTIONS, performAgentBrowserAction } = require("./agentBrowserActions");
+const { beforeAgentDeadline } = require("./agentDeadline");
 const { buildBrowserActionScript } = require("./browserActionScript.mjs");
-const { MacChromeWatch } = require("./macChromeWatch");
+const { isAgentNavigationAllowed } = require("./browserUrlPolicy");
+const { MacChromeWatch, guardBrowserWorker } = require("./macChromeWatch");
 
 const LOAD_POLL_MS = 50;
 // After an input or history step, a navigation it started has this long to begin.
 const NAVIGATION_START_MS = 150;
 const SCREENSHOT_QUALITY = 80;
 const SCREENSHOT_MAX_SIDE = 1568;
-// Actions that read or drive the current document, so its provenance must be known.
-const NAVIGATING_ACTIONS = new Set(["go_back", "go_forward", "reload"]);
+const TAB_GONE_ERROR = "the tab closed before the page loaded; Chrome may have stopped";
+// Workers Chrome holds at browser level until guarded: one can outlive the tab that started it.
+const WORKER_TYPES = new Set(["service_worker", "shared_worker"]);
 
 const sleep = (ms) =>
   new Promise((resolve) => {
@@ -125,7 +128,7 @@ class MacChromePageContents extends EventEmitter {
 
   /** Wait for the document `loaderId` to commit and stop loading, up to `deadlineAt`. */
   async loaded(loaderId, deadlineAt) {
-    while (Date.now() < deadlineAt) {
+    while (Date.now() < deadlineAt && !this.destroyed) {
       if (this.loaderId === loaderId && !this.loading) return true;
       // oxlint-disable-next-line no-await-in-loop -- polls until the load ends
       await sleep(LOAD_POLL_MS);
@@ -136,7 +139,7 @@ class MacChromePageContents extends EventEmitter {
   /** Wait for the main frame to stop loading, up to `deadlineAt`. */
   async settled(deadlineAt, { atLeastMs = 0 } = {}) {
     const startedAt = Date.now();
-    while (Date.now() < deadlineAt) {
+    while (Date.now() < deadlineAt && !this.destroyed) {
       if (!this.loading && Date.now() - startedAt >= atLeastMs) return true;
       // oxlint-disable-next-line no-await-in-loop -- polls until the load ends
       await sleep(LOAD_POLL_MS);
@@ -159,15 +162,8 @@ function live(deadlineAt, message = LATE_ERROR) {
 // Agents open web pages only: a data: or blob: document is a code channel the policy refuses.
 function agentNavigationRefusal(url) {
   if (url === "about:blank") return null;
-  let protocol;
-  try {
-    protocol = new URL(url).protocol;
-  } catch {
-    return "navigation blocked: that isn't a URL";
-  }
-  return protocol === "http:" || protocol === "https:"
-    ? null
-    : `navigation blocked: agents may open only http and https pages, not ${protocol} ones`;
+  const verdict = isAgentNavigationAllowed(url);
+  return verdict.ok ? null : verdict.error;
 }
 
 /** One agent tab: its page contents, watch and the registry methods agentBrowserActions.js calls. */
@@ -242,7 +238,12 @@ function createMacChromeAgent(
     // Only a new target is held paused. Chrome also announces every session attachToTarget
     // makes (the agent's, the viewer's) here, and those must be left alone.
     if (!waitingForDebugger) return;
-    // Anything else Chrome held for us (an extension's service worker) is no tab of the agent's.
+    // A page's service or shared worker runs on after the tab leaves its scope or closes, so
+    // it is held here too, not only under the tab. An extension's is no page's.
+    if (WORKER_TYPES.has(targetInfo?.type) && !/^chrome-extension:/i.test(targetInfo.url ?? "")) {
+      await guardBrowserWorker(connection, { sessionId, targetInfo }, { resolveHost, log });
+      return;
+    }
     if (targetInfo?.type !== "page" || !(await isAgentOpener(targetInfo.openerId))) {
       await connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId }).catch(() => {});
       await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
@@ -272,7 +273,12 @@ function createMacChromeAgent(
         autoAttach: true,
         waitForDebuggerOnStart: true,
         flatten: true,
-        filter: [{ type: "page", exclude: false }, { exclude: true }],
+        filter: [
+          { type: "page", exclude: false },
+          { type: "service_worker", exclude: false },
+          { type: "shared_worker", exclude: false },
+          { exclude: true },
+        ],
       })
       .catch((error) => {
         autoAttaching = null;
@@ -316,6 +322,8 @@ function createMacChromeAgent(
     // Events may come before or after the reply: wait for this navigation's own document.
     if (answer.loaderId) await tab.contents.loaded(answer.loaderId, deadlineAt);
     else await tab.contents.settled(deadlineAt);
+    // A Chrome that died mid-load didn't navigate; the next action would land in a new tab.
+    if (tab.contents.isDestroyed()) return { ok: false, error: TAB_GONE_ERROR };
     return { ok: true };
   }
 
@@ -329,11 +337,14 @@ function createMacChromeAgent(
     // CSS size, capped at the long side models read best: a 2x Chrome would send four times the bytes.
     const scale = Math.min(1, SCREENSHOT_MAX_SIDE / Math.max(width, height)) / dpr;
     live(deadlineAt);
-    const shot = await tab.page.sendCommand("Page.captureScreenshot", {
-      format: "jpeg",
-      quality: SCREENSHOT_QUALITY,
-      clip: { x: viewport.pageX ?? 0, y: viewport.pageY ?? 0, width, height, scale },
-    });
+    const shot = await beforeAgentDeadline(
+      tab.page.sendCommand("Page.captureScreenshot", {
+        format: "jpeg",
+        quality: SCREENSHOT_QUALITY,
+        clip: { x: viewport.pageX ?? 0, y: viewport.pageY ?? 0, width, height, scale },
+      }),
+      deadlineAt,
+    );
     return { ok: true, dataUrl: `data:image/jpeg;base64,${shot.data}` };
   }
 
@@ -430,7 +441,8 @@ function createMacChromeAgent(
     }),
     perform: timed(async (sessionId, action, params, { deadlineAt }) => {
       const tab = await agentTab(sessionId);
-      if (!NAVIGATING_ACTIONS.has(action)) {
+      // A history move loads another document, whose provenance the watch records as it loads.
+      if (!HISTORY_ACTIONS.has(action)) {
         const refused = tab.watch.documentError();
         if (refused) return { ok: false, error: refused };
       }
@@ -446,9 +458,9 @@ function createMacChromeAgent(
       if (agent) return agent;
       // snapshot and the basic scripts, as browserIpc's fallback.
       const { provenance: _provenance, ...actionParams } = params ?? {};
-      const result = await tab.contents.executeJavaScript(
-        buildBrowserActionScript(action, actionParams),
-        false,
+      const result = await beforeAgentDeadline(
+        tab.contents.executeJavaScript(buildBrowserActionScript(action, actionParams), false),
+        deadlineAt,
       );
       return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
     }),

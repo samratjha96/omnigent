@@ -10,7 +10,7 @@ const fs = require("node:fs");
 const path = require("node:path");
 const { randomUUID } = require("node:crypto");
 const { EventEmitter } = require("node:events");
-const { CHROME_EXECUTABLE, createMacChromeOwners } = require("./macChrome");
+const { CHROME_EXECUTABLE, createMacChromeOwners, readJson, writeJson } = require("./macChrome");
 const { MacChromeTabs } = require("./macChromeTabs");
 const { createMacChromeConsent } = require("./macChromeConsent");
 
@@ -43,16 +43,13 @@ function createMacChromeHost({
   /** This desktop's own id for the server's session binding, minted once. */
   function deviceId() {
     if (device) return device;
-    try {
-      const saved = JSON.parse(fs.readFileSync(deviceFile, "utf8"))?.id;
-      if (typeof saved === "string" && DEVICE_ID_RE.test(saved)) device = saved;
-    } catch {
-      /* first use */
-    }
+    const saved = readJson(deviceFile).id;
+    if (typeof saved === "string" && DEVICE_ID_RE.test(saved)) device = saved;
     if (!device) {
       device = `mac-${randomUUID()}`;
       fs.mkdirSync(userDataPath, { recursive: true, mode: 0o700 });
-      fs.writeFileSync(deviceFile, JSON.stringify({ id: device }), { mode: 0o600 });
+      // Atomic: a torn write would mint a new id, and this Mac's bindings would stop matching.
+      writeJson(deviceFile, { id: device });
     }
     return device;
   }
@@ -103,15 +100,12 @@ function createMacChromeHost({
   }
 
   /** The running Chrome's connection and its tab ownership, launching Chrome if needed. */
-  async function tabsFor(owner, server) {
+  async function tabsFor(owner) {
     const connection = await owner.ensure();
     let tabs = tabsByConnection.get(connection);
     if (!tabs) {
       tabs = new MacChromeTabs(connection, { log });
       tabsByConnection.set(connection, tabs);
-      // A restarted Chrome has none of the old tabs: views reattach, the agent starts fresh.
-      tabs.on("reset", (sessions) => events.emit("tabs-reset", { server, sessions }));
-      tabs.on("changed", (sessionId) => events.emit("tabs-changed", { server, sessionId }));
     }
     await tabs.start();
     return { connection, tabs };

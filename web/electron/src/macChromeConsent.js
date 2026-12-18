@@ -4,7 +4,7 @@
 // user. Asked once per session with a native dialog, remembered on this device
 // (keyed by server and session), and revocable.
 
-const fs = require("node:fs");
+const { readJson, writeJson } = require("./macChrome");
 
 const CONSENT_FILE_VERSION = 1;
 
@@ -19,10 +19,27 @@ const MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
 const USE_WRITE_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // After a "Don't Allow", the page may ask again only this often: no dialog storms.
 const ASK_AGAIN_INTERVAL_MS = 30 * 1000;
+// A dialog nobody answers (on another Space, say) counts as unanswered after this, and stops
+// holding up the server's other asks; its later answer is still saved.
+const ASK_TIMEOUT_MS = 60 * 1000;
+
+/** `promise`'s answer, or `value` once `ms` pass first. */
+function orAfter(promise, ms, value) {
+  let timer;
+  const late = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(value), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
 
 const lastUse = (entry) => Date.parse(entry?.usedAt ?? entry?.at ?? "");
 
-function createMacChromeConsent({ file, showDialog, now = Date.now }) {
+function createMacChromeConsent({
+  file,
+  showDialog,
+  now = Date.now,
+  askTimeoutMs = ASK_TIMEOUT_MS,
+}) {
   const asking = new Map();
   // One dialog at a time per server, so a page can't stack them up.
   const dialogs = new Map();
@@ -32,20 +49,12 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
 
   function read() {
     if (state) return state;
-    try {
-      const value = JSON.parse(fs.readFileSync(file, "utf8"));
-      if (
-        value?.version === CONSENT_FILE_VERSION &&
-        value.sessions &&
-        typeof value.sessions === "object"
-      ) {
-        state = value;
-        return state;
-      }
-    } catch {
-      /* missing or unreadable: nothing decided yet */
-    }
-    state = { version: CONSENT_FILE_VERSION, sessions: {} };
+    // Missing or unreadable: nothing decided yet.
+    const value = readJson(file);
+    state =
+      value.version === CONSENT_FILE_VERSION && value.sessions && typeof value.sessions === "object"
+        ? value
+        : { version: CONSENT_FILE_VERSION, sessions: {} };
     return state;
   }
 
@@ -56,9 +65,7 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
       .sort(([, a], [, b]) => lastUse(b) - lastUse(a))
       .slice(0, MAX_SESSIONS);
     state = { version: CONSENT_FILE_VERSION, sessions: Object.fromEntries(kept) };
-    const temporary = `${file}.${process.pid}.tmp`;
-    fs.writeFileSync(temporary, JSON.stringify(state, null, 2), { mode: 0o600 });
-    fs.renameSync(temporary, file);
+    writeJson(file, state);
   }
 
   /** `true` or `false` once decided for this session, else `undefined`. */
@@ -103,7 +110,7 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
       const generation = generations.get(key) ?? 0;
       const before = dialogs.get(server) ?? Promise.resolve();
       pending = (async () => {
-        await before.catch(() => {});
+        await orAfter(before.catch(() => {}), askTimeoutMs);
         const allowed = await showDialog({ window, server, sessionId, sessionTitle });
         // A revoke while the dialog was open is the newer answer.
         if ((generations.get(key) ?? 0) !== generation) return get(server, sessionId) === true;
@@ -117,7 +124,7 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
       asking.set(key, pending);
       dialogs.set(server, pending);
     }
-    return pending;
+    return orAfter(pending, askTimeoutMs, false);
   }
 
   /**

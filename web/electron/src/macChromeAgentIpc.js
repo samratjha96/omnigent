@@ -25,20 +25,7 @@ const USER_ID_MAX = 256;
 const MAX_RUN_ACTIONS = 512;
 // The server waits this long for an action's result after its claim; nothing runs later.
 const MAX_ACTION_MS = 30 * 1000;
-// One relay action is a navigate, a screenshot or a page action, with at most a retry.
-const MAX_STEPS_PER_ACTION = 4;
 const OPS = new Set(["navigate", "screenshot", "perform", "tabs"]);
-// Errors meaning this Mac's Chrome can't run the action now, so the relay uses the embedded
-// browser instead: not installed or can't be (platform, path), or failing to start (a crash
-// loop backing off, or a Chrome that shows no page), whose cause the error names.
-const UNAVAILABLE_REASONS = new Set([
-  "chrome_not_installed",
-  "unsupported_platform",
-  "unsafe_path",
-  "restarting",
-  "launch_failed",
-  "no_page",
-]);
 
 function sessionIdOf(args) {
   const sessionId = args?.sessionId;
@@ -58,7 +45,7 @@ function registerMacChromeAgentIpc(
   { ipcMain, BrowserWindow, resolveHost, resolveProxy, log = () => {} },
 ) {
   const agents = new WeakMap();
-  // Claims seen, by server, session and action: each one runs one action, its steps in order.
+  // Claims seen, by server, session and action: the deadline their first step fixed and their last step.
   const claims = new Map();
 
   async function agentFor(owner, server) {
@@ -82,29 +69,17 @@ function registerMacChromeAgentIpc(
     return agent;
   }
 
-  /**
-   * The deadline this step of the claim's one action runs to, or null when it may not run:
-   * the token and deadline are fixed by its first step, and steps only go forward, a few.
-   */
-  function spend(server, sessionId, { actionId, claimToken, step, deadlineAt }) {
+  /** The deadline this step of a claim runs to, or null when it already ran: steps only go forward. */
+  function spend(server, sessionId, { actionId, step, deadlineAt }) {
     const key = `${server}|${sessionId}|${actionId}`;
     const claim = claims.get(key);
-    if (!claim) {
-      const fixed = Math.min(deadlineAt, Date.now() + MAX_ACTION_MS);
-      claims.set(key, { claimToken, step, steps: 1, deadlineAt: fixed });
-      if (claims.size > MAX_RUN_ACTIONS) claims.delete(claims.keys().next().value);
-      return fixed;
-    }
-    if (
-      claim.claimToken !== claimToken ||
-      step <= claim.step ||
-      claim.steps >= MAX_STEPS_PER_ACTION
-    ) {
-      return null;
-    }
-    claim.step = step;
-    claim.steps += 1;
-    return claim.deadlineAt;
+    if (claim && step <= claim.step) return null;
+    // The first step fixes it, at most the server's wait for the result: the renderer can't extend it.
+    const fixed = claim?.deadlineAt ?? Math.min(deadlineAt, Date.now() + MAX_ACTION_MS);
+    claims.delete(key);
+    claims.set(key, { step, deadlineAt: fixed });
+    if (claims.size > MAX_RUN_ACTIONS) claims.delete(claims.keys().next().value);
+    return fixed;
   }
 
   ipcMain.handle("omnigent:mac-chrome:device-id", (event) => {
@@ -170,7 +145,6 @@ function registerMacChromeAgentIpc(
       if (Date.now() >= requestedDeadline) return { ok: false, error: EXPIRED_ERROR };
       const deadlineAt = spend(server, sessionId, {
         actionId,
-        claimToken,
         step,
         deadlineAt: requestedDeadline,
       });
@@ -194,15 +168,10 @@ function registerMacChromeAgentIpc(
           return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
       }
     } catch (error) {
-      // The user's sign-in window is never the agent's: it waits until the window closes.
-      if (error?.reason === "signing_in") {
-        return {
-          ok: false,
-          error:
-            "the user is signing in to their Mac's Chrome; try again once they close its window",
-        };
-      }
-      if (UNAVAILABLE_REASONS.has(error?.reason)) {
+      // The owner's and host's own errors (no Chrome, a crash loop backing off with its cause,
+      // the user's sign-in window, too many users, a stop) mean Chrome never ran this step: the
+      // relay runs it embedded, and the agent is told why.
+      if (typeof error?.reason === "string") {
         return { ok: false, error: error.message, unavailable: true };
       }
       return { ok: false, error: error?.message ?? String(error) };

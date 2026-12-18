@@ -24,6 +24,7 @@ const {
   isAgentNavigationAllowed,
   isProxyAddress,
 } = require("./browserUrlPolicy");
+const { withTimeout } = require("./withTimeout");
 
 const FETCH_PATTERNS = { patterns: [{ urlPattern: "*", requestStage: "Request" }] };
 const AUTO_ATTACH = { autoAttach: true, waitForDebuggerOnStart: true, flatten: true };
@@ -51,12 +52,61 @@ const WATCH_ENDED_ERROR = "the desktop stopped watching this tab; try again";
 const UNCONNECTED_ERROR =
   "the page got something without a connection the desktop could check; reload it with browser_reload";
 
-function withTimeout(promise, ms, value) {
-  let timer;
-  const late = new Promise((resolve) => {
-    timer = setTimeout(() => resolve(value), ms);
-  });
-  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+/** The policy's verdict for a request to `url`, from the Mac's own name resolution. */
+async function requestVerdict(url, resolveHost) {
+  const protocol = protocolOf(url);
+  if (LOCAL_SCHEMES.has(protocol)) return { ok: true };
+  if (protocol !== "http:" && protocol !== "https:" && protocol !== "ws:" && protocol !== "wss:") {
+    return { ok: false, error: `navigation blocked: ${protocol || "this"} URLs aren't allowed` };
+  }
+  const httpUrl = url.replace(/^ws/i, "http");
+  const { hostname } = new URL(httpUrl);
+  const tooLong = `navigation blocked: checking "${hostname}" took too long`;
+  return withTimeout(
+    checkAgentNavigation(httpUrl, resolveHost ? { resolveHost } : {}),
+    VERDICT_TIMEOUT_MS,
+    tooLong,
+  ).catch((error) => ({ ok: false, error: error.message }));
+}
+
+/** Answer a held request by the policy; a refusal fails it. */
+async function answerPausedRequest(send, { requestId, request }, verdictFor) {
+  const verdict = await verdictFor(request.url).catch((error) => ({
+    ok: false,
+    error: error.message,
+  }));
+  await (
+    verdict.ok
+      ? send("Fetch.continueRequest", { requestId })
+      : send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" })
+  ).catch(() => {});
+  return verdict;
+}
+
+/**
+ * Hold a service or shared worker Chrome attached at browser level to the policy for its
+ * whole life, whichever tab started it: its requests wait for the policy, and it runs only
+ * once they do. One whose hold can't be set stays paused, so it never runs.
+ */
+async function guardBrowserWorker(connection, { sessionId, targetInfo = {} }, options = {}) {
+  const { resolveHost, log = () => {} } = options;
+  const send = (method, params) => connection.send(method, params, { sessionId });
+  const onEvent = (method, params, eventSession) => {
+    if (method === "Target.detachedFromTarget" && params.sessionId === sessionId) {
+      connection.removeListener("event", onEvent);
+    } else if (method === "Fetch.requestPaused" && eventSession === sessionId) {
+      void answerPausedRequest(send, params, (url) => requestVerdict(url, resolveHost));
+    }
+  };
+  connection.on("event", onEvent);
+  try {
+    await send("Fetch.enable", FETCH_PATTERNS);
+    await send("Runtime.runIfWaitingForDebugger");
+  } catch (error) {
+    log(
+      `Mac Chrome left a ${targetInfo.type ?? "worker"} paused it couldn't hold: ${error.message}`,
+    );
+  }
 }
 
 function isInternalRedirect(response) {
@@ -172,24 +222,13 @@ class MacChromeWatch {
   /** The policy's verdict for a URL, reused per origin for a while. */
   async verdictFor(url) {
     const protocol = protocolOf(url);
-    if (LOCAL_SCHEMES.has(protocol)) return { ok: true };
-    if (
-      protocol !== "http:" &&
-      protocol !== "https:" &&
-      protocol !== "ws:" &&
-      protocol !== "wss:"
-    ) {
-      return { ok: false, error: `navigation blocked: ${protocol || "this"} URLs aren't allowed` };
+    if (!["http:", "https:", "ws:", "wss:"].includes(protocol)) {
+      return requestVerdict(url, this.resolveHost);
     }
-    const httpUrl = url.replace(/^ws/i, "http");
-    const { origin, hostname } = new URL(httpUrl);
+    const { origin } = new URL(url.replace(/^ws/i, "http"));
     const cached = this.verdicts.get(origin);
     if (cached && this.now() - cached.at < VERDICT_TTL_MS) return cached.verdict;
-    const verdict = await withTimeout(
-      checkAgentNavigation(httpUrl, this.resolveHost ? { resolveHost: this.resolveHost } : {}),
-      VERDICT_TIMEOUT_MS,
-      { ok: false, error: `navigation blocked: checking "${hostname}" took too long` },
-    );
+    const verdict = await requestVerdict(url, this.resolveHost);
     this.verdicts.delete(origin);
     this.verdicts.set(origin, { at: this.now(), verdict });
     if (this.verdicts.size > MAX_VERDICTS) this.verdicts.delete(this.verdicts.keys().next().value);
@@ -273,26 +312,20 @@ class MacChromeWatch {
   }
 
   async onRequest(params, sessionId) {
-    const { requestId, request } = params;
-    let verdict;
+    const send = (method, commandParams) => this.send(method, commandParams, sessionId);
+    const verdict = await answerPausedRequest(send, params, (url) => this.verdictFor(url));
+    if (verdict.ok) return;
+    this.log(`Mac Chrome blocked an agent tab's request: ${verdict.error}`);
+    // The user's own navigations in this tab are held too; the viewer can say why.
     try {
-      verdict = await this.verdictFor(request.url);
-    } catch (error) {
-      verdict = { ok: false, error: error.message };
+      this.onBlocked({
+        targetId: this.page.targetId,
+        url: params.request.url,
+        error: verdict.error,
+      });
+    } catch {
+      /* a listener's own bug */
     }
-    const reply = verdict.ok
-      ? this.send("Fetch.continueRequest", { requestId }, sessionId)
-      : this.send("Fetch.failRequest", { requestId, errorReason: "BlockedByClient" }, sessionId);
-    if (!verdict.ok) {
-      this.log(`Mac Chrome blocked an agent tab's request: ${verdict.error}`);
-      // The user's own navigations in this tab are held too; the viewer can say why.
-      try {
-        this.onBlocked({ targetId: this.page.targetId, url: request.url, error: verdict.error });
-      } catch {
-        /* a listener's own bug */
-      }
-    }
-    await reply.catch(() => {});
   }
 
   // Whatever came in, by where Chrome connected for it: as the runner's _judge_response does.
@@ -362,6 +395,7 @@ class MacChromeWatch {
 
 module.exports = {
   CHECKING_ERROR,
+  guardBrowserWorker,
   UNCONNECTED_ERROR,
   MacChromeWatch,
   UNGUARDED_ERROR,

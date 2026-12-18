@@ -253,9 +253,11 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     const owner = host.ownerForServer(SERVER);
     await owner.signInHeaded("https://accounts.google.com/");
     const result = await agent("s1", "navigate", { url: "https://public.example/" });
+    // The relay runs it in the embedded browser instead, saying why.
     assert.deepEqual(result, {
       ok: false,
-      error: "the user is signing in to their Mac's Chrome; try again once they close its window",
+      error: "Chrome is open for sign-in; try again once its window closes",
+      unavailable: true,
     });
     assert.equal(
       browsers.at(-1).sent.some((m) => m.method === "Page.navigate"),
@@ -263,17 +265,31 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     );
   });
 
+  it("says a navigation failed when Chrome dies before the page loads", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    browsers[0].hangNavigation = true;
+    const navigating = agent("s1", "navigate", { url: "https://second.example/" });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+    browsers[0].close("crashed");
+    const result = await navigating;
+    assert.equal(result.ok, false);
+    assert.match(result.error, /tab closed before the page loaded/);
+  });
+
   it("starts fresh tabs after Chrome restarts", async () => {
     const { agent, allow, browsers, host } = setup();
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/" });
-    const resets = [];
-    host.events.on("tabs-reset", (reset) => resets.push(reset));
-    browsers[0].close("crashed");
-    await new Promise((resolve) => {
-      setTimeout(resolve, 50);
+    const { tabs } = await host.tabsFor(host.ownerForServer(SERVER));
+    const reset = new Promise((resolve) => {
+      tabs.once("reset", resolve);
     });
-    assert.deepEqual(resets, [{ server: SERVER, sessions: ["s1"] }]);
+    browsers[0].close("crashed");
+    assert.deepEqual(await reset, ["s1"]);
     assert.deepEqual(await agent("s1", "navigate", { url: "https://second.example/" }), {
       ok: true,
     });
@@ -335,6 +351,83 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
   });
 
+  it("holds a page's service worker at browser level for its whole life, whichever tab started it", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    assert.deepEqual(
+      browser.autoAttach.filter.map((entry) => entry.type ?? "*"),
+      ["page", "service_worker", "shared_worker", "*"],
+    );
+    for (const type of ["service_worker", "shared_worker"]) {
+      const sid = `BW-${type}`;
+      browser.sessions.set(sid, {
+        targetId: `${sid}-T`,
+        child: true,
+        type,
+        resumed: false,
+        stalled: false,
+        waiting: [],
+      });
+      browser.emit({
+        method: "Target.attachedToTarget",
+        params: {
+          sessionId: sid,
+          targetInfo: { targetId: `${sid}-T`, type, url: "https://public.example/sw.js" },
+          waitingForDebugger: true,
+        },
+      });
+      // oxlint-disable-next-line no-await-in-loop -- one worker at a time
+      await tick();
+      // oxlint-disable-next-line no-await-in-loop -- one worker at a time
+      await tick();
+      const methods = browser.commands(sid).map((m) => m.method);
+      assert.deepEqual(methods, ["Fetch.enable", "Runtime.runIfWaitingForDebugger"], type);
+      for (const [url, expected] of [
+        ["http://127.0.0.1:9/", "Fetch.failRequest"],
+        ["https://public.example/data", "Fetch.continueRequest"],
+      ]) {
+        // oxlint-disable-next-line no-await-in-loop -- one request at a time
+        const decision = await browser.request(`${sid}-T`, url, { sessionId: sid });
+        assert.equal(decision.method, expected, `${type} ${url}`);
+      }
+    }
+  });
+
+  it("leaves a worker paused, never running, when its hold can't be set", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    browser.failChildCommand = "Fetch.enable";
+    browser.sessions.set("BW-FAIL", {
+      targetId: "BW-FAIL-T",
+      child: true,
+      type: "service_worker",
+      resumed: false,
+      stalled: false,
+      waiting: [],
+    });
+    browser.emit({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "BW-FAIL",
+        targetInfo: {
+          targetId: "BW-FAIL-T",
+          type: "service_worker",
+          url: "https://public.example/sw.js",
+        },
+        waitingForDebugger: true,
+      },
+    });
+    await tick();
+    await tick();
+    assert.ok(
+      !browser.commands("BW-FAIL").some((m) => m.method === "Runtime.runIfWaitingForDebugger"),
+    );
+  });
+
   it("lets go of anything else Chrome held for it, such as an extension's service worker", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
@@ -350,7 +443,11 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       method: "Target.attachedToTarget",
       params: {
         sessionId: "EXT1",
-        targetInfo: { targetId: "EXT-T", type: "service_worker" },
+        targetInfo: {
+          targetId: "EXT-T",
+          type: "service_worker",
+          url: "chrome-extension://abcdef/background.js",
+        },
         waitingForDebugger: true,
       },
     });
@@ -436,7 +533,7 @@ describe("macChrome agent — time limits and refusals", () => {
       // oxlint-disable-next-line no-await-in-loop -- one refusal per case
       const result = await agent("s1", "navigate", { url });
       assert.equal(result.ok, false, url);
-      assert.match(result.error, /only http and https/, url);
+      assert.match(result.error, /only http\/https/, url);
     }
   });
 
@@ -494,11 +591,10 @@ describe("macChrome agent IPC — leases, users and availability", () => {
     assert.deepEqual(again, { ok: false, error: "that browser action already ran" });
   });
 
-  it("runs one action per claim: its steps in order, a few, with its first token", async () => {
+  it("runs each step of a claim once, in order, and refuses an unknown op before spending one", async () => {
     const { agent, allow } = setup();
     await allow("s1");
-    const step = (n, extra = {}) =>
-      agent("s1", "screenshot", { actionId: "baction_steps", step: n, ...extra });
+    const step = (n) => agent("s1", "screenshot", { actionId: "baction_steps", step: n });
     assert.deepEqual(await agent("s1", "nonsense", { actionId: "baction_steps", step: 1 }), {
       ok: false,
       error: "Unknown Mac Chrome operation nonsense",
@@ -506,10 +602,8 @@ describe("macChrome agent IPC — leases, users and availability", () => {
     assert.equal((await step(1)).ok, true, "an unknown op spent nothing");
     assert.equal((await step(2)).ok, true);
     assert.equal((await step(2)).error, "that browser action already ran");
-    assert.equal((await step(3, { claimToken: "other" })).error, "that browser action already ran");
+    assert.equal((await step(1)).error, "that browser action already ran", "only forward");
     assert.equal((await step(3)).ok, true);
-    assert.equal((await step(4)).ok, true);
-    assert.equal((await step(5)).error, "that browser action already ran", "at most four");
   });
 
   it("holds every step to the first one's deadline, at most the server's 30 s", async () => {

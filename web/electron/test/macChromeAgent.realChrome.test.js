@@ -203,6 +203,29 @@ describe(
       assert.deepEqual(hits, []);
     });
 
+    it("keeps a service worker from the Mac's localhost after its tab has left", async () => {
+      benignPages.set("/linger-page", {
+        body: `<script>navigator.serviceWorker.register("/linger-sw.js");</script>`,
+      });
+      benignPages.set("/linger-sw.js", {
+        type: "text/javascript",
+        body: `self.addEventListener("install", (event) => event.waitUntil(
+          new Promise((resolve) => setTimeout(resolve, 1500)).then(() =>
+            fetch("http://127.0.0.1:${port}/linger").catch(() => {}))));`,
+      });
+      assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/linger-page` }), {
+        ok: true,
+      });
+      const deadline = Date.now() + 5000;
+      // oxlint-disable-next-line no-await-in-loop -- waits for the worker's script to load
+      while (!proxied.includes("/linger-sw.js") && Date.now() < deadline) await sleep(50);
+      // The tab leaves while the worker is still installing.
+      assert.deepEqual(await agent("navigate", { url: "about:blank" }), { ok: true });
+      await sleep(3000);
+      assert.ok(proxied.includes("/linger-sw.js"), "the worker was fetched");
+      assert.deepEqual(hits, []);
+    });
+
     it("acts in a background tab as fast as in the front one", async () => {
       assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/front` }), { ok: true });
       const first = (await agent("tabs", { params: { action: "list" } })).data.current_tab_id;

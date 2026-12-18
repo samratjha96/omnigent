@@ -337,6 +337,8 @@ class FakeCdpBrowser {
         );
       case "Page.navigate":
         this.reply(id, { frameId: page.frameId, loaderId: `L${this.nextLoader}` }, sessionId);
+        // A Chrome that dies mid-load never sends the new document's events.
+        if (this.hangNavigation) return undefined;
         return this.navigateTo(page, params.url);
       case "Page.reload":
         this.reply(id, {}, sessionId);

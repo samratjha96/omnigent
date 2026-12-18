@@ -169,6 +169,31 @@ describe("macChromeConsent", () => {
     assert.equal(await second, true);
   });
 
+  it("counts a dialog nobody answers as unanswered, without holding up the server's next", async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-consent-")), "c.json");
+    const shown = [];
+    let answerFirst;
+    const consent = createMacChromeConsent({
+      file,
+      askTimeoutMs: 50,
+      showDialog: (options) =>
+        new Promise((resolve) => {
+          shown.push(options.sessionId);
+          if (options.sessionId === "s1") answerFirst = resolve;
+          else resolve(true);
+        }),
+    });
+    assert.equal(await consent.ask(SERVER, "s1"), false, "unanswered, so not allowed");
+    assert.equal(consent.get(SERVER, "s1"), undefined, "and nothing saved");
+    assert.equal(await consent.ask(SERVER, "s2"), true);
+    assert.deepEqual(shown, ["s1", "s2"]);
+    answerFirst(true);
+    await new Promise((resolve) => {
+      setImmediate(resolve);
+    });
+    assert.equal(consent.get(SERVER, "s1"), true, "a late answer is still saved");
+  });
+
   it("keeps a session in use however old its answer, saving its use at most daily", async () => {
     let clock = Date.parse("2026-01-01T00:00:00Z");
     const { consent, file } = setup([true, true], { now: () => clock });
