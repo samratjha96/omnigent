@@ -28,11 +28,16 @@ const MAX_ACTION_MS = 30 * 1000;
 // One relay action is a navigate, a screenshot or a page action, with at most a retry.
 const MAX_STEPS_PER_ACTION = 4;
 const OPS = new Set(["navigate", "screenshot", "perform", "tabs"]);
-// Errors meaning this Mac can't run Chrome at all, so the relay uses the embedded browser instead.
+// Errors meaning this Mac's Chrome can't run the action now, so the relay uses the embedded
+// browser instead: not installed or can't be (platform, path), or failing to start (a crash
+// loop backing off, or a Chrome that shows no page), whose cause the error names.
 const UNAVAILABLE_REASONS = new Set([
   "chrome_not_installed",
   "unsupported_platform",
   "unsafe_path",
+  "restarting",
+  "launch_failed",
+  "no_page",
 ]);
 
 function sessionIdOf(args) {

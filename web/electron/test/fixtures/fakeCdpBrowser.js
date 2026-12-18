@@ -251,14 +251,15 @@ class FakeCdpBrowser {
           return this.error(id, "No target with given id found");
         const sid = `S${this.nextSession++}`;
         this.sessions.set(sid, { targetId: params.targetId });
-        // As Chrome does, with auto-attach on, every flattened attach is announced to the browser too.
-        if (this.autoAttach) {
-          const page = this.targets.get(params.targetId);
-          this.emit({
-            method: "Target.attachedToTarget",
-            params: { sessionId: sid, targetInfo: this.info(page), waitingForDebugger: false },
-          });
-        }
+        // As Chrome does, every flattened attach is announced to the browser before its reply.
+        this.emit({
+          method: "Target.attachedToTarget",
+          params: {
+            sessionId: sid,
+            targetInfo: this.info(this.targets.get(params.targetId)),
+            waitingForDebugger: false,
+          },
+        });
         return this.reply(id, { sessionId: sid });
       }
       case "Target.detachFromTarget":

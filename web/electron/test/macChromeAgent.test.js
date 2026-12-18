@@ -27,7 +27,7 @@ const ADDRESSES = { "public.example": ["93.184.215.14"], "second.example": ["93.
 
 let nextAction = 1;
 
-function setup({ consentAnswers = [], executablePath, resolveProxy } = {}) {
+function setup({ consentAnswers = [], executablePath, resolveProxy, launcher } = {}) {
   const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-"));
   const browsers = [];
   const dialogs = [];
@@ -41,7 +41,7 @@ function setup({ consentAnswers = [], executablePath, resolveProxy } = {}) {
     },
     ownerOptions: {
       executablePath: executablePath ?? process.execPath,
-      launcher: fakeLauncher(browsers),
+      launcher: launcher ?? fakeLauncher(browsers),
     },
   });
   hosts.push(host);
@@ -546,6 +546,21 @@ describe("macChrome agent IPC — leases, users and availability", () => {
     const result = await agent("s1", "navigate", { url: "https://public.example/" });
     assert.equal(result.ok, false);
     assert.equal(result.unavailable, true);
+  });
+
+  it("falls back to the embedded browser while Chrome fails to start, saying why", async () => {
+    const { agent, allow } = setup({
+      launcher: () => {
+        throw new Error("spawn EACCES");
+      },
+    });
+    await allow("s1");
+    const failed = await agent("s1", "navigate", { url: "https://public.example/" });
+    assert.equal(failed.unavailable, true);
+    assert.match(failed.error, /spawn EACCES/);
+    const backingOff = await agent("s1", "navigate", { url: "https://public.example/" });
+    assert.equal(backingOff.unavailable, true);
+    assert.match(backingOff.error, /isn't running \(Chrome did not start: spawn EACCES\)/);
   });
 
   it("keeps each of a server's users in their own Chrome profile", async () => {
