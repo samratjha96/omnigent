@@ -1,4 +1,4 @@
-import { onEmbeddedFallback, runsOnThisMacChrome } from "@/lib/macChrome";
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { browserPageLabel } from "@/lib/browserPageLabel";
@@ -410,12 +410,12 @@ export function useBrowserTabs(conversationId: string) {
       if (
         sourceConversationId === conversationId &&
         event.action === "navigate" &&
-        !runsOnThisMacChrome(event, sourceConversationId)
+        !routedByRelay(event)
       ) {
         selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
       }
     });
-    // One the Mac's Chrome was to run but the embedded browser does selects its tab after all.
+    // A routed action the embedded browser runs selects its tab, as any embedded one does.
     const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
       if (action === "navigate")
         selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));

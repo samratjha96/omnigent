@@ -67,7 +67,6 @@ export function macChromeBridge(): MacChromeBridge | null {
   return isMacChromeBridge(candidate) ? candidate : null;
 }
 
-// Known once the bridge answers, so event listeners can decide synchronously.
 let knownDeviceId: string | null = null;
 
 /** This desktop's device id, or null without a Mac Chrome bridge. */
@@ -79,30 +78,16 @@ export async function macChromeDeviceId(): Promise<string | null> {
   return knownDeviceId;
 }
 
-// The sessions whose answer this window has heard, so listeners know a declined one runs embedded.
-const knownConsent = new Map<string, boolean>();
-
-export function rememberMacChromeConsent(sessionId: string, allowed: boolean | null): void {
-  if (allowed === null) knownConsent.delete(sessionId);
-  else knownConsent.set(sessionId, allowed);
-}
-
 /**
- * Whether this desktop runs an agent action on its Mac Chrome rather than the
- * embedded browser: the runner allows it, the session is bound here, and the
- * user hasn't declined for this session.
+ * Whether the relay decides where this action runs: a desktop's Mac Chrome may.
+ * It says which once it has the claim: `onMacChromeAction` for the Mac's Chrome,
+ * `onEmbeddedFallback` for the embedded browser, so nothing else predicts it.
  */
-export function runsOnThisMacChrome(
-  event: { macChromeEligible?: boolean; boundDevice?: string | null },
-  sessionId?: string | null,
-): boolean {
-  return (
-    event.macChromeEligible === true &&
-    knownDeviceId !== null &&
-    typeof event.boundDevice === "string" &&
-    event.boundDevice === knownDeviceId &&
-    (!sessionId || knownConsent.get(sessionId) !== false)
-  );
+export function routedByRelay(event: {
+  macChromeEligible?: boolean;
+  boundDevice?: string | null;
+}): boolean {
+  return event.macChromeEligible === true && typeof event.boundDevice === "string";
 }
 
 type MacChromeActionListener = (sessionId: string, action: string) => void;
@@ -131,9 +116,9 @@ type EmbeddedFallbackListener = (sessionId: string, action: string) => void;
 const embeddedFallbackListeners = new Set<EmbeddedFallbackListener>();
 
 /**
- * Tell listeners the embedded browser is about to run an action this desktop's Mac Chrome
- * was to run (a "Don't Allow", a refused claim, no Chrome): what skipped showing the
- * Browser pane for it shows it now, as for any embedded action.
+ * Tell listeners the embedded browser is about to run an action the relay routed (a
+ * "Don't Allow", a refused claim, no Chrome, another desktop's that never claimed it):
+ * what skipped showing the Browser pane for it shows it now, as for any embedded action.
  */
 export function noteEmbeddedFallback(sessionId: string, action: string): void {
   for (const listener of embeddedFallbackListeners) {
@@ -188,6 +173,3 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
     return false;
   }
 }
-
-// Prime the id at load, so the first action's listeners already know it.
-void macChromeDeviceId().catch(() => {});

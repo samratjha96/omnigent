@@ -1500,10 +1500,31 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     expect(macChrome.agent).toHaveBeenCalled();
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
     expect(postedResult()).toEqual({
-      result: { ok: true, data: { final_url: "https://example.com" } },
+      result: {
+        ok: true,
+        data: { final_url: "https://example.com" },
+        // The agent hears why the Mac's Chrome didn't run it.
+        notice:
+          "Ran in the desktop's embedded browser, not this session's Mac Chrome: Google Chrome is not installed",
+      },
       claim_token: "tok_1",
     });
     expect(fallbacks).toEqual([[expect.any(String), "navigate"]]);
+  });
+
+  it("shows another desktop's action that this window runs embedded, as the relay decides", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: string[] = [];
+    const unsubscribe = onEmbeddedFallback((_session, action) => fallbacks.push(action));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, "other-device"));
+    unsubscribe();
+    expect(claimBodies()).toEqual([null]);
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(fallbacks).toEqual(["navigate"]);
   });
 
   it("offers nothing once the session was answered, or where Chrome can't run", async () => {

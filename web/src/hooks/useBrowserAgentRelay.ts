@@ -14,7 +14,7 @@ import {
   macChromeDeviceId,
   noteEmbeddedFallback,
   notifyMacChromeAction,
-  rememberMacChromeConsent,
+  routedByRelay,
   sessionBinding,
   type MacChromeAgentRequest,
   type MacChromeBridge,
@@ -116,6 +116,8 @@ interface ActionResult {
   error?: string;
   data?: Record<string, unknown>;
   data_url?: string;
+  /** Why an action the session's Mac Chrome was to run ran in the embedded browser instead. */
+  notice?: string;
 }
 
 async function performAction(
@@ -334,7 +336,6 @@ export async function offerMacChrome(
   // Unbound and owned by this user, or nothing to offer.
   if ((await sessionBinding(sessionId)) !== null) return;
   const allowed = (await mac.consent(sessionId, "ask").catch(() => false)) === true;
-  rememberMacChromeConsent(sessionId, allowed);
   if (allowed) await bindSession(sessionId, deviceId);
 }
 
@@ -450,7 +451,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       // The server's wait starts when it takes the claim, after this.
       const deadlineAt = agentActionDeadlineBeforeClaim();
       // Runs the claimed action in this window's embedded browser.
-      const runEmbedded = async (claimToken: string) => {
+      const runEmbedded = async (claimToken: string, notice?: string) => {
         // browser_tabs can open a URL, so it establishes provenance too.
         const navigates = navigatesAgentBrowser(evt.action);
         // Every action but a navigation reads or drives the page already open.
@@ -548,8 +549,9 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
                 },
               );
         }
-        emitBrowserActionSettled(evt, sourceConversationId, result);
-        await postResult(sourceConversationId, evt.actionId, claimToken, result);
+        const posted: ActionResult = notice ? { ...result, notice } : result;
+        emitBrowserActionSettled(evt, sourceConversationId, posted);
+        await postResult(sourceConversationId, evt.actionId, claimToken, posted);
       };
       // The session's bound desktop runs it on the Mac's Chrome, once the user allows that.
       const mac = evt.macChromeEligible ? macChromeBridge() : null;
@@ -559,7 +561,6 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       let declined = false;
       if (mac && deviceId && boundHere) {
         const saved = await mac.consent(sourceConversationId, "get").catch(() => null);
-        if (saved === false) rememberMacChromeConsent(sourceConversationId, false);
         declined =
           saved === false ||
           (mac.available !== undefined && !(await mac.available().catch(() => ({ ok: false }))).ok);
@@ -574,7 +575,6 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
           // Asked once the action is held: the server waits only a moment for a claim.
           const allowed =
             (await mac.consent(sourceConversationId, "ask").catch(() => false)) === true;
-          rememberMacChromeConsent(sourceConversationId, allowed);
           if (!allowed || cancelled) {
             noteEmbeddedFallback(sourceConversationId, evt.action);
             await runEmbedded(macToken);
@@ -612,9 +612,13 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
             { actionId: evt.actionId, claimToken: macToken, deadlineAt },
           );
           if (unavailable) {
-            // Chrome can't run on this Mac: the embedded browser does it, with the same claim.
+            // Chrome didn't run it (not installed, failing to start…): the embedded browser
+            // does, with the same claim, and the agent is told why.
             noteEmbeddedFallback(sourceConversationId, evt.action);
-            await runEmbedded(macToken);
+            await runEmbedded(
+              macToken,
+              `Ran in the desktop's embedded browser, not this session's Mac Chrome: ${result.error ?? "it is unavailable"}`,
+            );
             return;
           }
           await post(result);
@@ -624,8 +628,8 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
       const claimToken = await claimAction(sourceConversationId, evt.actionId);
       if (!claimToken) return;
-      // Bound here but run embedded (declined, or the server refused the Mac claim).
-      if (boundHere) noteEmbeddedFallback(sourceConversationId, evt.action);
+      // Routed, but run embedded here: declined, the Mac claim refused, or another desktop's.
+      if (routedByRelay(evt)) noteEmbeddedFallback(sourceConversationId, evt.action);
       await runEmbedded(claimToken);
       // A session no desktop runs yet: offer this one, for its later actions.
       if (mac && deviceId && evt.boundDevice == null)

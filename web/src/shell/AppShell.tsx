@@ -1,4 +1,4 @@
-import { onEmbeddedFallback, runsOnThisMacChrome } from "@/lib/macChrome";
+import { onEmbeddedFallback, routedByRelay } from "@/lib/macChrome";
 import { withBasePath } from "@/lib/basePath";
 import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
@@ -2690,12 +2690,12 @@ function AppShellImpl() {
     const unsubscribeLink = onInAppLinkOpen(surfaceBrowserTab);
     const unsubscribeAction = onBrowserActionRequest((evt, sourceConversationId) => {
       if (evt.action !== "navigate" || !sourceConversationId) return;
-      // The Mac's Chrome runs it, so the embedded Browser has nothing to show.
-      if (runsOnThisMacChrome(evt, sourceConversationId)) return;
+      // The relay says where it runs; an embedded run shows through the fallback below.
+      if (routedByRelay(evt)) return;
       // The agent navigates its current tab (browser_tabs).
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
     });
-    // One the Mac's Chrome was to run but the embedded browser did (a "Don't Allow") shows here after all.
+    // A routed action the embedded browser runs (a "Don't Allow", say) shows here.
     const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
       if (action !== "navigate") return;
       surfaceBrowserTab(sourceConversationId, agentBrowserTabId(sourceConversationId));
