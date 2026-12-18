@@ -127,20 +127,29 @@ export function onMacChromeAction(listener: MacChromeActionListener): () => void
   };
 }
 
-// Actions this window ran in the embedded browser after all (a "Don't Allow", say), by id.
-const embeddedFallbacks = new Set<string>();
+type EmbeddedFallbackListener = (sessionId: string, action: string) => void;
+const embeddedFallbackListeners = new Set<EmbeddedFallbackListener>();
 
-export function noteEmbeddedFallback(actionId: string): void {
-  embeddedFallbacks.add(actionId);
-  if (embeddedFallbacks.size > 100) {
-    const oldest = embeddedFallbacks.values().next();
-    if (!oldest.done) embeddedFallbacks.delete(oldest.value);
+/**
+ * Tell listeners the embedded browser is about to run an action this desktop's Mac Chrome
+ * was to run (a "Don't Allow", a refused claim, no Chrome): what skipped showing the
+ * Browser pane for it shows it now, as for any embedded action.
+ */
+export function noteEmbeddedFallback(sessionId: string, action: string): void {
+  for (const listener of embeddedFallbackListeners) {
+    try {
+      listener(sessionId, action);
+    } catch (error) {
+      console.warn("[mac-chrome] fallback listener failed", error);
+    }
   }
 }
 
-/** Whether the action fell back to the embedded browser; each is answered once. */
-export function takeEmbeddedFallback(actionId: string): boolean {
-  return embeddedFallbacks.delete(actionId);
+export function onEmbeddedFallback(listener: EmbeddedFallbackListener): () => void {
+  embeddedFallbackListeners.add(listener);
+  return () => {
+    embeddedFallbackListeners.delete(listener);
+  };
 }
 
 function bindingPath(sessionId: string): string {

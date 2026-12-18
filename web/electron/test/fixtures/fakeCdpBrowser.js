@@ -30,6 +30,8 @@ class FakeCdpBrowser {
       result: { type: "string", value: `evaluated ${expression.length}` },
     });
     this.failChildCommand = null;
+    // Browser-level commands that fail once each, as a Chrome busy starting up might.
+    this.failOnce = new Set();
     this.closed = false;
     // Browser-level auto-attach: new pages start paused, attached on a session of their own.
     this.autoAttach = null;
@@ -219,6 +221,7 @@ class FakeCdpBrowser {
     this.sent.push(message);
     const { id, method, params = {}, sessionId } = message;
     if (sessionId) return this.handleSession(id, method, params, sessionId);
+    if (this.failOnce.delete(method)) return this.error(id, `${method} failed`);
     switch (method) {
       case "Browser.getVersion":
         return this.reply(id, { product: "HeadlessChrome/999" });

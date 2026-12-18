@@ -3,7 +3,7 @@
 // behind a stand-in ipcMain, with the real MacChrome owner launching an
 // in-process fake DevTools endpoint through its launcher seam.
 
-const { describe, it, afterEach } = require("node:test");
+const { describe, it, afterEach, mock } = require("node:test");
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -11,7 +11,10 @@ const path = require("node:path");
 
 const { createMacChromeHost } = require("../src/macChromeHost");
 const { registerMacChromeAgentIpc } = require("../src/macChromeAgentIpc");
-const { fakeLauncher } = require("./fixtures/fakeCdpBrowser");
+const { CdpConnection } = require("../src/macChromeCdp");
+const { createMacChromeAgent } = require("../src/macChromeAgent");
+const { MacChromeTabs } = require("../src/macChromeTabs");
+const { FakeCdpBrowser, fakeLauncher } = require("./fixtures/fakeCdpBrowser");
 
 const SERVER = "https://omnigent.example.com";
 const hosts = [];
@@ -50,7 +53,7 @@ function setup({ consentAnswers = [], executablePath, resolveProxy } = {}) {
     resolveHost: async (hostname) => {
       if (hostname === "slow.example") {
         await new Promise((resolve) => {
-          setTimeout(resolve, 80);
+          setTimeout(resolve, 1000);
         });
         return ["93.184.215.30"];
       }
@@ -361,6 +364,22 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     );
   });
 
+  it("turns pop-up holding on again after a failure, before it uses a tab", async () => {
+    const browser = new FakeCdpBrowser();
+    browser.failOnce.add("Target.setAutoAttach");
+    const connection = new CdpConnection(browser.transport());
+    const tabs = new MacChromeTabs(connection);
+    await tabs.start();
+    const agent = createMacChromeAgent(connection, tabs, {
+      resolveHost: async () => ["93.184.215.14"],
+    });
+    const result = await agent.navigate("s1", "https://public.example/", {
+      deadlineAt: Date.now() + 5000,
+    });
+    assert.deepEqual(result, { ok: true });
+    assert.equal(browser.autoAttach?.waitForDebuggerOnStart, true);
+  });
+
   it("resumes at once a page no agent tab opened", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
@@ -395,12 +414,15 @@ describe("macChrome agent — time limits and refusals", () => {
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/" });
     const navigations = () => browsers[0].sent.filter((m) => m.method === "Page.navigate").length;
-    // second.example's lookup isn't cached yet; the deadline passes while it runs.
+    // slow.example's lookup takes a second; the deadline passes while it runs, not before.
     const result = await agent("s1", "navigate", {
       url: "https://slow.example/",
-      deadlineAt: Date.now() + 30,
+      deadlineAt: Date.now() + 500,
     });
-    assert.equal(result.ok, false);
+    assert.deepEqual(result, {
+      ok: false,
+      error: "the browser action ran out of time; it stopped before going on",
+    });
     assert.equal(navigations(), 1);
   });
 
@@ -470,6 +492,48 @@ describe("macChrome agent IPC — leases, users and availability", () => {
       actionId: "baction_once",
     });
     assert.deepEqual(again, { ok: false, error: "that browser action already ran" });
+  });
+
+  it("runs one action per claim: its steps in order, a few, with its first token", async () => {
+    const { agent, allow } = setup();
+    await allow("s1");
+    const step = (n, extra = {}) =>
+      agent("s1", "screenshot", { actionId: "baction_steps", step: n, ...extra });
+    assert.deepEqual(await agent("s1", "nonsense", { actionId: "baction_steps", step: 1 }), {
+      ok: false,
+      error: "Unknown Mac Chrome operation nonsense",
+    });
+    assert.equal((await step(1)).ok, true, "an unknown op spent nothing");
+    assert.equal((await step(2)).ok, true);
+    assert.equal((await step(2)).error, "that browser action already ran");
+    assert.equal((await step(3, { claimToken: "other" })).error, "that browser action already ran");
+    assert.equal((await step(3)).ok, true);
+    assert.equal((await step(4)).ok, true);
+    assert.equal((await step(5)).error, "that browser action already ran", "at most four");
+  });
+
+  it("holds every step to the first one's deadline, at most the server's 30 s", async () => {
+    const { agent, allow } = setup();
+    await allow("s1");
+    const startedAt = Date.now();
+    const first = await agent("s1", "screenshot", {
+      actionId: "baction_late",
+      step: 1,
+      deadlineAt: startedAt + 10 * 60 * 1000,
+    });
+    assert.equal(first.ok, true);
+    const now = mock.method(Date, "now", () => startedAt + 31 * 1000);
+    try {
+      const later = await agent("s1", "screenshot", {
+        actionId: "baction_late",
+        step: 2,
+        deadlineAt: startedAt + 10 * 60 * 1000,
+      });
+      assert.equal(later.ok, false);
+      assert.match(later.error, /ran out of time/);
+    } finally {
+      now.mock.restore();
+    }
   });
 
   it("says Chrome can't run here, so the relay uses the embedded browser", async () => {

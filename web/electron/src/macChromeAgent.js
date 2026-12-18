@@ -264,15 +264,26 @@ function createMacChromeAgent(
   connection.on("event", (method, params, sessionId) => {
     if (!sessionId && method === "Target.attachedToTarget") void onPageAttached(params);
   });
-  const ready = connection.send("Target.setAutoAttach", {
-    autoAttach: true,
-    waitForDebuggerOnStart: true,
-    flatten: true,
-    filter: [{ type: "page", exclude: false }, { exclude: true }],
-  });
+  // Pop-ups are held only once this is on, so no tab is used before it, and a failure is retried.
+  let autoAttaching = null;
+  function ready() {
+    autoAttaching ??= connection
+      .send("Target.setAutoAttach", {
+        autoAttach: true,
+        waitForDebuggerOnStart: true,
+        flatten: true,
+        filter: [{ type: "page", exclude: false }, { exclude: true }],
+      })
+      .catch((error) => {
+        autoAttaching = null;
+        throw error;
+      });
+    return autoAttaching;
+  }
+  ready().catch(() => {});
 
   async function tabFor(targetId) {
-    await ready;
+    await ready();
     let pending = open.get(targetId);
     if (!pending) {
       pending = remember(

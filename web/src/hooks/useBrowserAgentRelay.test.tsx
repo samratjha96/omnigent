@@ -28,7 +28,7 @@ import { readArcaHostId, writeArcaHostId } from "@/lib/arcaHost";
 import { emitBrowserActionRequest, onBrowserActionSettled } from "@/lib/browserActionBus";
 import type { BrowserActionRequestEvent } from "@/lib/events";
 import { useBrowserAgentRelay } from "./useBrowserAgentRelay";
-import { onMacChromeAction, takeEmbeddedFallback } from "@/lib/macChrome";
+import { onEmbeddedFallback, onMacChromeAction } from "@/lib/macChrome";
 import { AGENT_ACTION_EXPIRED_ERROR } from "@/components/BrowserPane/agentTools/deadline";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
 import legacyActions from "../../electron/test/fixtures/browserActions-v0.18.json";
@@ -1256,7 +1256,12 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
       .mockResolvedValueOnce(jsonResponse({ claimed: false, refused: "binding_changed" }))
       .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
       .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: string[] = [];
+    const unsubscribe = onEmbeddedFallback((_session, action) => fallbacks.push(action));
     await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    unsubscribe();
+    // The Browser pane was skipped for a Mac run; the embedded one shows it after all.
+    expect(fallbacks).toEqual(["navigate"]);
     expect(claimBodies()).toEqual([
       JSON.stringify({ executor: "mac_chrome", device_id: DEVICE }),
       null,
@@ -1440,16 +1445,19 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     authenticatedFetch
       .mockResolvedValueOnce(WON)
       .mockResolvedValue(jsonResponse({ resolved: true }));
+    const fallbacks: [string, string][] = [];
+    const unsubscribe = onEmbeddedFallback((session, action) => fallbacks.push([session, action]));
     await runAction(
       macEvent("navigate", { url: "https://example.com" }, DEVICE, "baction_nochrome"),
     );
+    unsubscribe();
     expect(macChrome.agent).toHaveBeenCalled();
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
     expect(postedResult()).toEqual({
       result: { ok: true, data: { final_url: "https://example.com" } },
       claim_token: "tok_1",
     });
-    expect(takeEmbeddedFallback("baction_nochrome")).toBe(true);
+    expect(fallbacks).toEqual([[expect.any(String), "navigate"]]);
   });
 
   it("offers nothing once the session was answered, or where Chrome can't run", async () => {

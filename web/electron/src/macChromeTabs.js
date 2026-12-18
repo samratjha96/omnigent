@@ -43,7 +43,11 @@ class MacChromeTabs extends EventEmitter {
       await this.connection.send("Target.setDiscoverTargets", { discover: true });
       const { targetInfos = [] } = await this.connection.send("Target.getTargets");
       for (const info of targetInfos) this.remember(info);
-    })();
+    })().catch((error) => {
+      // The next start tries again on the same connection.
+      this.ready = null;
+      throw error;
+    });
     return this.ready;
   }
 

@@ -23,6 +23,11 @@ const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_RE = /^[A-Za-z0-9._~:-]{1,256}$/;
 const USER_ID_MAX = 256;
 const MAX_RUN_ACTIONS = 512;
+// The server waits this long for an action's result after its claim; nothing runs later.
+const MAX_ACTION_MS = 30 * 1000;
+// One relay action is a navigate, a screenshot or a page action, with at most a retry.
+const MAX_STEPS_PER_ACTION = 4;
+const OPS = new Set(["navigate", "screenshot", "perform", "tabs"]);
 // Errors meaning this Mac can't run Chrome at all, so the relay uses the embedded browser instead.
 const UNAVAILABLE_REASONS = new Set([
   "chrome_not_installed",
@@ -48,8 +53,8 @@ function registerMacChromeAgentIpc(
   { ipcMain, BrowserWindow, resolveHost, resolveProxy, log = () => {} },
 ) {
   const agents = new WeakMap();
-  // Actions already run, by server, session and action: a claim is spent once.
-  const ranActions = new Set();
+  // Claims seen, by server, session and action: each one runs one action, its steps in order.
+  const claims = new Map();
 
   async function agentFor(owner, server) {
     const { connection, tabs } = await host.tabsFor(owner, server);
@@ -72,12 +77,29 @@ function registerMacChromeAgentIpc(
     return agent;
   }
 
-  function spend(server, sessionId, actionId) {
+  /**
+   * The deadline this step of the claim's one action runs to, or null when it may not run:
+   * the token and deadline are fixed by its first step, and steps only go forward, a few.
+   */
+  function spend(server, sessionId, { actionId, claimToken, step, deadlineAt }) {
     const key = `${server}|${sessionId}|${actionId}`;
-    if (ranActions.has(key)) return false;
-    ranActions.add(key);
-    if (ranActions.size > MAX_RUN_ACTIONS) ranActions.delete(ranActions.values().next().value);
-    return true;
+    const claim = claims.get(key);
+    if (!claim) {
+      const fixed = Math.min(deadlineAt, Date.now() + MAX_ACTION_MS);
+      claims.set(key, { claimToken, step, steps: 1, deadlineAt: fixed });
+      if (claims.size > MAX_RUN_ACTIONS) claims.delete(claims.keys().next().value);
+      return fixed;
+    }
+    if (
+      claim.claimToken !== claimToken ||
+      step <= claim.step ||
+      claim.steps >= MAX_STEPS_PER_ACTION
+    ) {
+      return null;
+    }
+    claim.step = step;
+    claim.steps += 1;
+    return claim.deadlineAt;
   }
 
   ipcMain.handle("omnigent:mac-chrome:device-id", (event) => {
@@ -119,7 +141,7 @@ function registerMacChromeAgentIpc(
       if (!host.consent.use(server, sessionId)) {
         return { ok: false, error: "this session's agent may not use your Mac's Chrome" };
       }
-      // Only an action the server leased to this device for the session runs, and only once.
+      // Shaped like the server's claim; main can't check it with the server (see the top).
       const { actionId, claimToken } = args ?? {};
       if (
         typeof actionId !== "string" ||
@@ -132,13 +154,23 @@ function registerMacChromeAgentIpc(
           error: "an action needs the server's claim to run on the Mac's Chrome",
         };
       }
-      const deadlineAt = Number(args.deadlineAt);
-      if (!Number.isFinite(deadlineAt) || Date.now() >= deadlineAt) {
-        return { ok: false, error: EXPIRED_ERROR };
+      if (!OPS.has(args.op)) {
+        return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
       }
-      if (!spend(server, sessionId, `${actionId}|${args.op}|${args.step ?? 0}`)) {
-        return { ok: false, error: "that browser action already ran" };
+      const step = Number(args.step ?? 1);
+      const requestedDeadline = Number(args.deadlineAt);
+      if (!Number.isInteger(step) || step < 1 || !Number.isFinite(requestedDeadline)) {
+        return { ok: false, error: "an action needs its step and deadline" };
       }
+      if (Date.now() >= requestedDeadline) return { ok: false, error: EXPIRED_ERROR };
+      const deadlineAt = spend(server, sessionId, {
+        actionId,
+        claimToken,
+        step,
+        deadlineAt: requestedDeadline,
+      });
+      if (deadlineAt === null) return { ok: false, error: "that browser action already ran" };
+      if (Date.now() >= deadlineAt) return { ok: false, error: EXPIRED_ERROR };
       const owner = host.ownerFor(event, userIdOf(args));
       owner.touch();
       const agent = await agentFor(owner, server);

@@ -350,13 +350,14 @@ async function claimAction(
   try {
     const resp = await authenticatedFetch(
       `/v1/sessions/${encodeURIComponent(conversationId)}/browser/action_claim/${encodeURIComponent(actionId)}`,
-      executor
-        ? {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify(executor),
-          }
-        : { method: "POST" },
+      {
+        method: "POST",
+        // Other windows race for the same claim, and one late after a 429 has lost it anyway.
+        retryRateLimited: false,
+        ...(executor
+          ? { headers: { "Content-Type": "application/json" }, body: JSON.stringify(executor) }
+          : {}),
+      },
     );
     if (!resp.ok) return null;
     const body = (await resp.json()) as { claimed?: boolean; claim_token?: string };
@@ -538,7 +539,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
             (await mac.consent(sourceConversationId, "ask").catch(() => false)) === true;
           rememberMacChromeConsent(sourceConversationId, allowed);
           if (!allowed || cancelled) {
-            noteEmbeddedFallback(evt.actionId);
+            noteEmbeddedFallback(sourceConversationId, evt.action);
             await runEmbedded(macToken);
             return;
           }
@@ -575,7 +576,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
           );
           if (unavailable) {
             // Chrome can't run on this Mac: the embedded browser does it, with the same claim.
-            noteEmbeddedFallback(evt.actionId);
+            noteEmbeddedFallback(sourceConversationId, evt.action);
             await runEmbedded(macToken);
             return;
           }
@@ -586,6 +587,10 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       // Claim FIRST — only the winner proceeds, so two windows can't double-execute.
       const claimToken = await claimAction(sourceConversationId, evt.actionId);
       if (!claimToken) return;
+      // A Mac claim the server refused (the binding changed, say) runs embedded after all.
+      if (mac && deviceId && evt.boundDevice === deviceId) {
+        noteEmbeddedFallback(sourceConversationId, evt.action);
+      }
       await runEmbedded(claimToken);
       // A session no desktop runs yet: offer this one, for its later actions.
       if (mac && deviceId && evt.boundDevice == null)

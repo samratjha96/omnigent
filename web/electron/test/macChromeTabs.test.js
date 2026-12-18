@@ -124,6 +124,17 @@ describe("macChromeTabs — tabs a session opens, closes and shows", () => {
     assert.equal(browser.targets.has(second), false);
   });
 
+  it("tries discovery again after a failure on the same connection", async () => {
+    const browser = new FakeCdpBrowser();
+    browser.failOnce.add("Target.getTargets");
+    const connection = new CdpConnection(browser.transport());
+    const tabs = new MacChromeTabs(connection);
+    await assert.rejects(tabs.start(), /getTargets failed/);
+    await tabs.start();
+    const [start] = browser.targets.keys();
+    assert.equal(await tabs.ensureSessionTab("A"), start);
+  });
+
   it("resets every session when Chrome's connection closes", async () => {
     const { browser, tabs } = await setup();
     await tabs.ensureSessionTab("A");

@@ -1,4 +1,4 @@
-import { runsOnThisMacChrome } from "@/lib/macChrome";
+import { onEmbeddedFallback, runsOnThisMacChrome } from "@/lib/macChrome";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { browserPageLabel } from "@/lib/browserPageLabel";
@@ -415,9 +415,15 @@ export function useBrowserTabs(conversationId: string) {
         selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
       }
     });
+    // One the Mac's Chrome was to run but the embedded browser does selects its tab after all.
+    const unsubscribeFallback = onEmbeddedFallback((sourceConversationId, action) => {
+      if (action === "navigate")
+        selectBrowser(sourceConversationId, agentBrowserTabId(conversationId));
+    });
     const unsubscribeLink = onInAppLinkOpen(selectBrowser);
     return () => {
       unsubscribeAction();
+      unsubscribeFallback();
       unsubscribeLink();
     };
   }, [conversationId]);

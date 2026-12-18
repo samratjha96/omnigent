@@ -225,10 +225,9 @@ describe(
       const size = jpegSize(shot.dataUrl.split(",")[1]);
       assert.ok(size && Math.max(size.width, size.height) <= 1568, JSON.stringify(size));
       const css = (await inAgentTab("[innerWidth, innerHeight]")).result.value;
-      assert.ok(
-        Math.abs(size.width - Math.min(css[0], 1568)) <= 2,
-        `${JSON.stringify(size)} vs ${css}`,
-      );
+      // The long side is capped, so a tall window scales its width down too.
+      const expectedWidth = css[0] * Math.min(1, 1568 / Math.max(css[0], css[1]));
+      assert.ok(Math.abs(size.width - expectedWidth) <= 2, `${JSON.stringify(size)} vs ${css}`);
     });
   },
 );
