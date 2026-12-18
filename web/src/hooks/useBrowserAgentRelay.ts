@@ -259,29 +259,64 @@ export async function runOnMacChrome(
     actionId,
     claimToken,
     deadlineAt,
-  }: { actionId: string; claimToken: string; deadlineAt: number },
+    sourceHostId = null,
+    rememberedArcaHostId = null,
+    sourceIsArcaHost = false,
+  }: {
+    actionId: string;
+    claimToken: string;
+    deadlineAt: number;
+    /** The session's host, as the in-app browser gets it: main decides from it where localhost is allowed. */
+    sourceHostId?: string | null;
+    rememberedArcaHostId?: string | null;
+    sourceIsArcaHost?: boolean;
+  },
 ): Promise<{ result: ActionResult; unavailable: boolean }> {
   let unavailable = false;
   let step = 0;
   const notices = new Set<string>();
   const userId = getCurrentUserId() ?? "local";
+  // Every call carries the session's host, as the in-app browser's reads do.
+  const readHostOptions: BrowserHostOptions = {
+    sessionHostProtocol: SESSION_HOST_PROTOCOL,
+    sshPreviewProtocol: SSH_PREVIEW_PROTOCOL,
+    trustedRemotePreviewProtocol: TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+    sourceHostId,
+  };
   const call = async (
-    request: Omit<MacChromeAgentRequest, "actionId" | "claimToken" | "userId" | "deadlineAt">,
+    request: Omit<
+      MacChromeAgentRequest,
+      "actionId" | "claimToken" | "userId" | "deadlineAt" | "hostOptions"
+    >,
+    hostOptions: BrowserHostOptions = readHostOptions,
   ) => {
     step += 1;
-    const answer = await mac.agent({ ...request, actionId, claimToken, userId, step, deadlineAt });
+    const answer = await mac.agent({
+      ...request,
+      actionId,
+      claimToken,
+      userId,
+      step,
+      deadlineAt,
+      hostOptions,
+    });
     if (answer.unavailable) unavailable = true;
     if (answer.notice) notices.add(answer.notice);
     return answer;
   };
   try {
-    const perform = (name: string, params?: Record<string, unknown>) =>
-      call({ sessionId, op: "perform", action: name, params: params ?? {} });
-    // The desktop primitives `dispatch` calls, pointed at the Mac's Chrome.
+    const perform = (
+      name: string,
+      params?: Record<string, unknown>,
+      options?: BrowserHostOptions,
+    ) => call({ sessionId, op: "perform", action: name, params: params ?? {} }, options);
+    // The desktop primitives `dispatch` calls, pointed at the Mac's Chrome, with the same host
+    // options (and the localhost preview's retry) the in-app browser gets.
     const macDesktop: BrowserDesktopBridge = {
-      browserOpenOrNavigate: (_id, url) => call({ sessionId, op: "navigate", url }),
-      browserScreenshot: () => call({ sessionId, op: "screenshot" }),
-      browserPerformAction: (_id, name, params) => perform(name, params),
+      browserOpenOrNavigate: (_id, url, _bounds, options) =>
+        call({ sessionId, op: "navigate", url }, { ...readHostOptions, ...options }),
+      browserScreenshot: (_id, options) => call({ sessionId, op: "screenshot" }, options),
+      browserPerformAction: (_id, name, params, options) => perform(name, params, options),
     };
     // Relay provenance is the relay's; the Mac's Chrome takes trusted input, as host Chrome does.
     const { provenance: _fromModel, ...modelArgs } = args;
@@ -290,7 +325,16 @@ export async function runOnMacChrome(
     if (MAC_CHROME_CORE_ACTIONS.has(action)) {
       const sent =
         action === "click" || action === "type" ? { ...modelArgs, provenance } : modelArgs;
-      result = await dispatch(sessionId, action, sent, macDesktop, null, null, false);
+      result = await dispatch(
+        sessionId,
+        action,
+        sent,
+        macDesktop,
+        sourceHostId,
+        rememberedArcaHostId,
+        sourceIsArcaHost,
+        readHostOptions,
+      );
     } else if (action === "tabs") {
       const r = await call({ sessionId, op: "tabs", params: modelArgs });
       result = r.ok
@@ -485,15 +529,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
             }
           : undefined;
         const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
-        const sourceIsArcaHost =
-          navigates && sourceHostId !== null
-            ? queryClient
-                .getQueriesData<Host[]>({ queryKey: ["hosts"] })
-                .flatMap(([, rows]) => rows ?? [])
-                .some(
-                  (host) => host.host_id === sourceHostId && isArcaHost(host, rememberedArcaHostId),
-                )
-            : false;
+        const sourceIsArcaHost = navigates && isArcaSessionHost(sourceHostId, rememberedArcaHostId);
         // The agent browser tools act on the session's current agent tab, within the deadline.
         const agentDispatch = (
           ...[id, action, args, bridge, ...rest]: Parameters<typeof dispatch>
@@ -557,6 +593,12 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         await postResult(sourceConversationId, evt.actionId, claimToken, posted);
       };
       // The session's bound desktop runs it on the Mac's Chrome, once the user allows that.
+      const isArcaSessionHost = (hostId: string | null, rememberedArcaHostId: string | null) =>
+        hostId !== null &&
+        queryClient
+          .getQueriesData<Host[]>({ queryKey: ["hosts"] })
+          .flatMap(([, rows]) => rows ?? [])
+          .some((host) => host.host_id === hostId && isArcaHost(host, rememberedArcaHostId));
       const mac = evt.macChromeEligible ? macChromeBridge() : null;
       const deviceId = mac ? await macChromeDeviceId().catch(() => null) : null;
       const boundHere = mac !== null && deviceId !== null && evt.boundDevice === deviceId;
@@ -607,12 +649,22 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
             return;
           }
           notifyMacChromeAction(sourceConversationId, evt.action);
+          // Main decides from the session's host where localhost is allowed, as for the in-app browser.
+          const sourceHostId = await fetchSessionHostId(sourceConversationId, { queryClient });
+          const rememberedArcaHostId = evt.action === "navigate" ? readArcaHostId() : null;
           const { result, unavailable } = await runOnMacChrome(
             mac,
             sourceConversationId,
             evt.action,
             evt.args,
-            { actionId: evt.actionId, claimToken: macToken, deadlineAt },
+            {
+              actionId: evt.actionId,
+              claimToken: macToken,
+              deadlineAt,
+              sourceHostId,
+              rememberedArcaHostId,
+              sourceIsArcaHost: isArcaSessionHost(sourceHostId, rememberedArcaHostId),
+            },
           );
           if (unavailable) {
             // Chrome didn't run it (not installed, failing to start…): the embedded browser

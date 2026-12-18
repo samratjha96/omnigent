@@ -107,11 +107,22 @@ function realChrome({ chromeArgs = [] } = {}) {
         hostname === BENIGN || hostname === REBOUND ? [BENIGN_ADDRESS] : [],
       resolveProxy: async (url) =>
         new URL(url).hostname === BENIGN ? `PROXY 127.0.0.1:${proxyPort}` : "DIRECT",
+      // main.js's localhost hooks, stubbed: a session on host "mac" is on this Mac, one on
+      // "devbox" an SSH host the user allowed; any other may not open localhost.
+      localhost: {
+        getAgentContextForEvent: (_event, opts) => ({
+          sourceHostId: opts?.sourceHostId ?? null,
+          ...(opts?.sourceHostId === "mac" ? { hostIsThisMachine: true } : {}),
+          ...(opts?.sourceHostId === "devbox" ? { hostIsSshPreview: true } : {}),
+        }),
+        allowsLocalhost: (_event, context) =>
+          context.hostIsThisMachine === true || context.hostIsSshPreview === true,
+      },
     });
     const mainFrame = { url: `${SERVER}/c/s1` };
     const event = { sender: { getURL: () => mainFrame.url, mainFrame }, senderFrame: mainFrame };
     invoke = (channel, args) => handlers.get(channel)(event, args);
-    for (const sessionId of ["s1", "s2"]) {
+    for (const sessionId of ["s1", "s2", "s3"]) {
       // oxlint-disable-next-line no-await-in-loop -- one dialog at a time
       await invoke("omnigent:mac-chrome:consent", { sessionId, op: "ask" });
     }
@@ -461,6 +472,87 @@ describe(
       assert.deepEqual(hits, []);
       const text = (await inAgentTab("document.body.innerText")).result.value;
       assert.match(text, /SW SAID: ERR/, "its fetch was refused");
+    });
+  },
+);
+
+describe(
+  "macChrome agent — real Google Chrome, localhost by the in-app browser's rule",
+  { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
+  () => {
+    const rc = realChrome();
+    const { agent, inAgentTab } = rc;
+    const servers = [];
+    const devHits = [];
+    // A dev server on this Mac, and one standing in for an SSH host's port already forwarded here.
+    async function devServer(name) {
+      const server = http.createServer((request, response) => {
+        devHits.push(`${name} ${request.url}`);
+        response.setHeader("content-type", "text/html");
+        response.end(`<title>${name}</title><p>${name} is up</p>`);
+      });
+      await new Promise((resolve) => {
+        server.listen(0, "127.0.0.1", resolve);
+      });
+      servers.push(server);
+      return server.address().port;
+    }
+    after(() => {
+      for (const server of servers) server.close();
+    });
+    const hostOptions = (sourceHostId) => ({
+      hostOptions: {
+        sessionHostProtocol: 1,
+        sshPreviewProtocol: 1,
+        trustedRemotePreviewProtocol: 1,
+        sourceHostId,
+      },
+    });
+
+    it("opens its own localhost for an agent on this Mac", async () => {
+      const port = await devServer("mac-dev");
+      const opened = await agent("navigate", {
+        url: `http://localhost:${port}/`,
+        ...hostOptions("mac"),
+      });
+      assert.deepEqual(opened, { ok: true });
+      const snapshot = await agent("perform", { action: "snapshot", ...hostOptions("mac") });
+      assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+      assert.match(snapshot.result, /mac-dev/);
+      assert.match((await inAgentTab("document.body.innerText")).result.value, /mac-dev is up/);
+      const shot = await agent("screenshot", hostOptions("mac"));
+      assert.equal(shot.ok, true, JSON.stringify(shot));
+    });
+
+    it("opens an SSH host's forwarded localhost for its agent", async () => {
+      const port = await devServer("devbox-forward");
+      const opened = await agent(
+        "navigate",
+        { url: `http://127.0.0.1:${port}/`, ...hostOptions("devbox") },
+        "s2",
+      );
+      assert.deepEqual(opened, { ok: true });
+      const snapshot = await agent(
+        "perform",
+        { action: "snapshot", ...hostOptions("devbox") },
+        "s2",
+      );
+      assert.match(snapshot.result, /devbox-forward/);
+    });
+
+    it("keeps localhost from a session whose host may not use it", async () => {
+      const port = await devServer("off-limits");
+      const hitsBefore = devHits.length;
+      // A fresh session, so no page from an allowed host is in its tab.
+      const refused = await agent(
+        "navigate",
+        { url: `http://localhost:${port}/`, ...hostOptions("elsewhere") },
+        "s3",
+      );
+      assert.equal(refused.ok, false);
+      assert.match(refused.error, /localhost/);
+      await sleep(500);
+      assert.deepEqual(devHits.slice(hitsBefore), []);
     });
   },
 );

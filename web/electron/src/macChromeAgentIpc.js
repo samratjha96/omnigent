@@ -17,7 +17,14 @@
 // session, and every page the agent sees is held to the navigation policy
 // (macChromeWatch.js).
 
+const { randomUUID } = require("node:crypto");
 const { createMacChromeAgent, EXPIRED_ERROR } = require("./macChromeAgent");
+const {
+  SESSION_HOST_PROTOCOL,
+  SSH_PREVIEW_PROTOCOL,
+  TRUSTED_REMOTE_PREVIEW_PROTOCOL,
+  hasHostLocalAccess,
+} = require("./hostIdentity");
 
 const SESSION_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const TOKEN_RE = /^[A-Za-z0-9._~:-]{1,256}$/;
@@ -35,6 +42,25 @@ function sessionIdOf(args) {
   return sessionId;
 }
 
+// The renderer's routing hints for the session's host, as it sends them to the in-app browser.
+const HOST_OPTION_KEYS = [
+  "sessionHostProtocol",
+  "sshPreviewProtocol",
+  "trustedRemotePreviewProtocol",
+  "sourceHostId",
+  "sourceSshTarget",
+  "rememberedArcaHostId",
+  "sourceIsArcaHost",
+];
+
+function hostOptionsOf(args) {
+  const given = args?.hostOptions;
+  if (!given || typeof given !== "object") return {};
+  return Object.fromEntries(
+    HOST_OPTION_KEYS.filter((key) => key in given).map((key) => [key, given[key]]),
+  );
+}
+
 function userIdOf(args) {
   const userId = args?.userId;
   return typeof userId === "string" && userId && userId.length <= USER_ID_MAX ? userId : "local";
@@ -42,8 +68,105 @@ function userIdOf(args) {
 
 function registerMacChromeAgentIpc(
   host,
-  { ipcMain, BrowserWindow, resolveHost, resolveProxy, log = () => {} },
+  { ipcMain, BrowserWindow, resolveHost, resolveProxy, localhost = {}, log = () => {} },
 ) {
+  /**
+   * The session's localhost rule for an action: exactly the in-app browser's. Main builds the
+   * agent context from the renderer's host hints and decides from its own records whether
+   * that host may open localhost (`localhost` is main.js's shared hooks). Without them, never.
+   */
+  function localhostPolicy(event, hostOptions) {
+    const context = localhost.getAgentContextForEvent?.(event, hostOptions) ?? {};
+    return {
+      allowLocalhost: localhost.allowsLocalhost?.(event, context) === true,
+      sourceHostId: typeof context.sourceHostId === "string" ? context.sourceHostId : null,
+      hostLocal: hasHostLocalAccess(context),
+    };
+  }
+
+  /**
+   * Navigate, and if the session's host may not open localhost yet, recover as the in-app
+   * browser does (browserIpc.js): reconnect Arca, or ask the user to allow the SSH preview or
+   * trust the host. An allowed one tells the renderer to check the session's host and retry.
+   */
+  async function navigateWithLocalhostRecovery(
+    event,
+    agent,
+    sessionId,
+    url,
+    deadlineAt,
+    hostOptions,
+  ) {
+    let result = await agent.navigate(sessionId, url, {
+      deadlineAt,
+      policy: localhostPolicy(event, hostOptions),
+    });
+    if (result.ok || result.localhostBlocked !== true) return result;
+    let recovered;
+    let recoveryRequested = false;
+    try {
+      recovered =
+        (await localhost.recoverAgentNavigationForEvent?.(
+          event,
+          url,
+          hostOptions.sourceHostId,
+          hostOptions.rememberedArcaHostId,
+          hostOptions.sourceIsArcaHost,
+          () => {
+            recoveryRequested = true;
+          },
+        )) === true;
+    } catch {
+      recovered = false;
+    }
+    let allowed = false;
+    if (!recovered && hostOptions.sessionHostProtocol === SESSION_HOST_PROTOCOL) {
+      try {
+        if (hostOptions.sshPreviewProtocol === SSH_PREVIEW_PROTOCOL) {
+          allowed =
+            (await localhost.requestPreviewHostForEvent?.(event, url, hostOptions)) === true;
+        }
+        if (
+          !allowed &&
+          !recoveryRequested &&
+          hostOptions.trustedRemotePreviewProtocol === TRUSTED_REMOTE_PREVIEW_PROTOCOL
+        ) {
+          allowed =
+            (await localhost.requestTrustedRemoteHostForEvent?.(event, url, hostOptions)) === true;
+        }
+      } catch {
+        allowed = false;
+      }
+    }
+    if (allowed) {
+      // Consent may outlive a session-host change; the renderer must resolve it again.
+      return {
+        ok: false,
+        retryWithFreshHost: true,
+        navigationRetryToken: randomUUID(),
+        error: "Localhost access allowed; refresh the session host before retrying.",
+      };
+    }
+    if (recovered) {
+      result = await agent.navigate(sessionId, url, {
+        deadlineAt,
+        policy: localhostPolicy(event, hostOptions),
+      });
+      if (result.ok) return result;
+    }
+    const hint = localhost.getAgentNavigationHintForEvent?.(
+      event,
+      url,
+      hostOptions.sourceHostId,
+      hostOptions.rememberedArcaHostId,
+      hostOptions.sourceIsArcaHost,
+      result.localhostBlocked === true,
+      hostOptions.trustedRemotePreviewProtocol,
+    );
+    const { localhostBlocked: _blocked, ...answer } = result;
+    return hint ? { ...answer, error: `${answer.error} ${hint}` } : answer;
+  }
+
   const agents = new WeakMap();
   // Claims seen, by server, session and action: the deadline their first step fixed and their last step.
   const claims = new Map();
@@ -153,17 +276,27 @@ function registerMacChromeAgentIpc(
       const owner = host.ownerFor(event, userIdOf(args));
       owner.touch();
       const agent = await agentFor(owner, server);
+      const hostOptions = hostOptionsOf(args);
+      const policy = () => localhostPolicy(event, hostOptions);
       switch (args.op) {
         case "navigate":
-          return await agent.navigate(sessionId, String(args.url ?? ""), { deadlineAt });
+          return await navigateWithLocalhostRecovery(
+            event,
+            agent,
+            sessionId,
+            String(args.url ?? ""),
+            deadlineAt,
+            hostOptions,
+          );
         case "screenshot":
-          return await agent.screenshot(sessionId, { deadlineAt });
+          return await agent.screenshot(sessionId, { deadlineAt, policy: policy() });
         case "perform":
           return await agent.perform(sessionId, String(args.action ?? ""), args.params ?? {}, {
             deadlineAt,
+            policy: policy(),
           });
         case "tabs":
-          return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt });
+          return await agent.tabs(sessionId, args.params ?? {}, { deadlineAt, policy: policy() });
         default:
           return { ok: false, error: `Unknown Mac Chrome operation ${String(args.op)}` };
       }

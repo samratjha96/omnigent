@@ -1,10 +1,11 @@
 "use strict";
 
-// Hold a Mac Chrome tab the agent has used to the agent navigation policy, as
-// the runner's chrome_browser_agent_watch.py does for host Chrome, and from
-// the Mac's own network vantage point. It fails closed:
-// - every request waits for the policy (browserUrlPolicy.js, never the Mac's
-//   localhost or private networks) before Chrome sends it;
+// Hold a Mac Chrome tab the agent has used to the agent navigation policy, from
+// the Mac's own network vantage point, by the in-app browser's rules
+// (browserViewRegistry.js), whose policy functions it calls. It fails closed:
+// - every request waits for the policy (browserUrlPolicy.js) before Chrome
+//   sends it: never private networks, and localhost only where the session's
+//   host may open it, as in the in-app browser (`setAllowLocalhost`);
 // - a frame or worker it can't hold is never resumed, and while it lives the
 //   page is not shown to the agent;
 // - a page Chrome fetched anything for from an address the policy refuses (a
@@ -13,8 +14,8 @@
 //   withheld from the agent. The cache and service workers are bypassed so every
 //   response reports where Chrome connected for it.
 //
-// What it can't stop: a WebSocket isn't interceptable, so one to the Mac's
-// localhost is only detected (its page is withheld), not prevented; nor is a
+// What it can't stop: a WebSocket isn't interceptable, so one to a refused
+// address is only detected (its page is withheld), not prevented; nor is a
 // DNS answer that changes between the check and the connection. Chrome's Local
 // Network Access is what keeps a public page from reaching private addresses.
 
@@ -22,6 +23,8 @@ const {
   checkAgentNavigation,
   isAgentConnectionAllowed,
   isAgentNavigationAllowed,
+  isDirectOnly,
+  isLocalhostSubdomain,
   isProxyAddress,
 } = require("./browserUrlPolicy");
 const { withTimeout } = require("./withTimeout");
@@ -49,24 +52,50 @@ const UNGUARDED_ERROR =
 const CHECKING_ERROR =
   "the page opened a connection the desktop is still checking; try again in a moment";
 const WATCH_ENDED_ERROR = "the desktop stopped watching this tab; try again";
-const UNCONNECTED_ERROR =
-  "the page got something without a connection the desktop could check; reload it with browser_reload";
 
-/** The policy's verdict for a request to `url`, from the Mac's own name resolution. */
-async function requestVerdict(url, resolveHost) {
+function hostnameOf(url) {
+  return URL.canParse(url) ? new URL(url).hostname : "";
+}
+
+/**
+ * Chromium pins `*.localhost` to loopback, so only a proxy could send it elsewhere; an
+ * unknown route counts as proxied. The in-app browser's rule (browserViewRegistry.js).
+ */
+async function directLocalhostRoute(url, hostname, resolveProxy) {
+  const blocked = {
+    ok: false,
+    error: `navigation blocked: host "${hostname}" may be routed through a proxy`,
+  };
+  try {
+    return resolveProxy && isDirectOnly(await resolveProxy(url)) ? { ok: true } : blocked;
+  } catch {
+    return blocked;
+  }
+}
+
+/**
+ * The policy's verdict for a request to `url`, from the Mac's own name resolution, as the
+ * in-app browser judges its agent views' requests: localhost only where the session's host
+ * may use it (`allowLocalhost`).
+ */
+async function requestVerdict(url, { resolveHost, resolveProxy, allowLocalhost = false } = {}) {
   const protocol = protocolOf(url);
   if (LOCAL_SCHEMES.has(protocol)) return { ok: true };
   if (protocol !== "http:" && protocol !== "https:" && protocol !== "ws:" && protocol !== "wss:") {
     return { ok: false, error: `navigation blocked: ${protocol || "this"} URLs aren't allowed` };
   }
   const httpUrl = url.replace(/^ws/i, "http");
-  const { hostname } = new URL(httpUrl);
+  const hostname = hostnameOf(httpUrl);
   const tooLong = `navigation blocked: checking "${hostname}" took too long`;
-  return withTimeout(
-    checkAgentNavigation(httpUrl, resolveHost ? { resolveHost } : {}),
+  const verdict = await withTimeout(
+    checkAgentNavigation(httpUrl, { allowLocalhost, ...(resolveHost ? { resolveHost } : {}) }),
     VERDICT_TIMEOUT_MS,
     tooLong,
   ).catch((error) => ({ ok: false, error: error.message }));
+  if (verdict.ok && isLocalhostSubdomain(hostname)) {
+    return directLocalhostRoute(url, hostname, resolveProxy);
+  }
+  return verdict;
 }
 
 /** Answer a held request by the policy; a refusal fails it. */
@@ -84,19 +113,29 @@ async function answerPausedRequest(send, { requestId, request }, verdictFor) {
 }
 
 /**
- * Whether what came in `response` may reach the agent, by where Chrome connected for it:
- * as the runner's _judge_response does. Through a proxy, the proxy's own address is allowed.
+ * Whether what came in `response` may reach the agent, by where Chrome connected for it, as
+ * the in-app browser judges its agent views' responses: a response without an address is
+ * refused (Chrome's own redirects, an HSTS upgrade, carry nothing and are judged by URL),
+ * localhost only where allowed and `*.localhost` only on a direct route, and a proxy's own
+ * address is allowed.
  */
-async function responseVerdict(response, { hop = false, resolveProxy, resolveHost } = {}) {
+async function responseVerdict(
+  response,
+  { hop = false, resolveProxy, resolveHost, allowLocalhost = false } = {},
+) {
   const url = String(response?.url ?? "");
   const ip = response?.remoteIPAddress || null;
-  // With the cache and service workers bypassed, only Chrome's own redirects (an HSTS
-  // upgrade) come without a connection; they carry nothing from the network.
-  let verdict;
-  if (ip) verdict = isAgentConnectionAllowed(url, ip);
-  else if (hop && isInternalRedirect(response)) verdict = isAgentNavigationAllowed(url);
-  else verdict = { ok: false, error: UNCONNECTED_ERROR };
-  if (!verdict.ok && ip && resolveProxy) {
+  const hostname = hostnameOf(url);
+  const localhostSubdomain = isLocalhostSubdomain(hostname);
+  let verdict =
+    hop && !ip && isInternalRedirect(response)
+      ? isAgentNavigationAllowed(url, { allowLocalhost })
+      : isAgentConnectionAllowed(url, ip, { allowLocalhost });
+  if (verdict.ok && allowLocalhost && localhostSubdomain) {
+    verdict = await directLocalhostRoute(url, hostname, resolveProxy);
+  }
+  // A proxy would resolve `*.localhost` on its own network, so those must connect to loopback.
+  if (!verdict.ok && ip && !localhostSubdomain && resolveProxy) {
     try {
       if (await isProxyAddress(ip, await resolveProxy(url), resolveHost)) verdict = { ok: true };
     } catch {
@@ -120,9 +159,17 @@ async function responseVerdict(response, { hop = false, resolveProxy, resolveHos
 async function guardBrowserWorker(
   connection,
   { sessionId, targetInfo = {}, waitingForDebugger = false },
-  { resolveHost, resolveProxy, onRefused = () => {}, log = () => {} } = {},
+  {
+    resolveHost,
+    resolveProxy,
+    allowLocalhost = () => false,
+    onRefused = () => {},
+    log = () => {},
+  } = {},
 ) {
   const send = (method, params) => connection.send(method, params, { sessionId });
+  // Asked per request: whether every agent tab may open localhost now.
+  const policy = () => ({ resolveHost, resolveProxy, allowLocalhost: allowLocalhost() === true });
   const kind = targetInfo.type ?? "worker";
   let refused = false;
   const refuse = (error) => {
@@ -137,7 +184,7 @@ async function guardBrowserWorker(
   };
   const judge = async (response, hop) => {
     if (!/^https?:\/\//i.test(String(response?.url ?? ""))) return;
-    const verdict = await responseVerdict(response, { hop, resolveProxy, resolveHost });
+    const verdict = await responseVerdict(response, { hop, ...policy() });
     if (!verdict.ok) refuse(`got something the agent may not see: ${verdict.error}`);
   };
   const onEvent = (method, params, eventSession) => {
@@ -147,13 +194,13 @@ async function guardBrowserWorker(
     }
     if (eventSession !== sessionId) return;
     if (method === "Fetch.requestPaused") {
-      void answerPausedRequest(send, params, (url) => requestVerdict(url, resolveHost));
+      void answerPausedRequest(send, params, (url) => requestVerdict(url, policy()));
     } else if (method === "Network.responseReceived") {
       void judge(params.response, false);
     } else if (method === "Network.requestWillBeSent" && params.redirectResponse) {
       void judge(params.redirectResponse, true);
     } else if (method === "Network.webSocketCreated") {
-      void requestVerdict(params.url, resolveHost).then((verdict) => {
+      void requestVerdict(params.url, policy()).then((verdict) => {
         if (!verdict.ok) refuse(`opened a WebSocket the agent may not: ${verdict.error}`);
       });
     }
@@ -208,6 +255,8 @@ class MacChromeWatch {
     this.resolveProxy = resolveProxy;
     this.now = now;
     this.log = log;
+    // Whether the session's host may open localhost, as the in-app browser decides; set per action.
+    this.allowLocalhost = false;
     this.verdicts = new Map();
     this.documents = new Map();
     this.mainFrameId = null;
@@ -291,16 +340,31 @@ class MacChromeWatch {
     return false;
   }
 
+  /** Follow the session's current localhost rule; verdicts made under another are dropped. */
+  setAllowLocalhost(allowLocalhost) {
+    if (this.allowLocalhost === allowLocalhost) return;
+    this.allowLocalhost = allowLocalhost;
+    this.verdicts.clear();
+  }
+
+  policy() {
+    return {
+      resolveHost: this.resolveHost,
+      resolveProxy: this.resolveProxy,
+      allowLocalhost: this.allowLocalhost,
+    };
+  }
+
   /** The policy's verdict for a URL, reused per origin for a while. */
   async verdictFor(url) {
     const protocol = protocolOf(url);
     if (!["http:", "https:", "ws:", "wss:"].includes(protocol)) {
-      return requestVerdict(url, this.resolveHost);
+      return requestVerdict(url, this.policy());
     }
     const { origin } = new URL(url.replace(/^ws/i, "http"));
     const cached = this.verdicts.get(origin);
     if (cached && this.now() - cached.at < VERDICT_TTL_MS) return cached.verdict;
-    const verdict = await requestVerdict(url, this.resolveHost);
+    const verdict = await requestVerdict(url, this.policy());
     this.verdicts.delete(origin);
     this.verdicts.set(origin, { at: this.now(), verdict });
     if (this.verdicts.size > MAX_VERDICTS) this.verdicts.delete(this.verdicts.keys().next().value);
@@ -409,11 +473,7 @@ class MacChromeWatch {
     this.checking += 1;
     let verdict;
     try {
-      verdict = await responseVerdict(response, {
-        hop,
-        resolveProxy: this.resolveProxy,
-        resolveHost: this.resolveHost,
-      });
+      verdict = await responseVerdict(response, { hop, ...this.policy() });
     } finally {
       this.checking -= 1;
     }
@@ -460,8 +520,9 @@ class MacChromeWatch {
 
 module.exports = {
   CHECKING_ERROR,
+  requestVerdict,
+  responseVerdict,
   guardBrowserWorker,
-  UNCONNECTED_ERROR,
   MacChromeWatch,
   UNGUARDED_ERROR,
   UNSEEN_ERROR,

@@ -165,17 +165,37 @@ function live(deadlineAt, message = LATE_ERROR) {
 }
 
 // Agents open web pages only: a data: or blob: document is a code channel the policy refuses.
-function agentNavigationRefusal(url) {
+// Localhost only where the session's host may use it, as in the in-app browser.
+function agentNavigationRefusal(url, allowLocalhost) {
   if (url === "about:blank") return null;
-  const verdict = isAgentNavigationAllowed(url);
-  return verdict.ok ? null : verdict.error;
+  const verdict = isAgentNavigationAllowed(url, { allowLocalhost });
+  return verdict.ok ? null : verdict;
 }
 
+/** A navigation refused by the policy, keeping `localhostBlocked` for the localhost recovery. */
+function refusedNavigation(verdict) {
+  return {
+    ok: false,
+    error: verdict.error,
+    ...(verdict.localhostBlocked ? { localhostBlocked: true } : {}),
+  };
+}
+
+// Where the session's host may open localhost, for one action; none by default.
+const NO_LOCALHOST = Object.freeze({ allowLocalhost: false, sourceHostId: null, hostLocal: false });
+const HOST_CHANGED_ERROR = "Session host changed; the previous browser page is no longer available";
+
+class ActionRefusal extends Error {}
+
 /** One agent tab: its page contents, watch and the registry methods agentBrowserActions.js calls. */
-async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log, paused = false }) {
+async function guardAgentPage(
+  page,
+  { resolveHost, resolveProxy, onBlocked, log, paused = false, policy = NO_LOCALHOST },
+) {
   const targetId = page.targetId;
   const contents = new MacChromePageContents(page);
   const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
+  watch.setAllowLocalhost(policy.allowLocalhost);
   // An open dialog stops the page's script, so every action would wait out its time: each is
   // dismissed (a "leave this page?" accepted), and the agent hears what the page showed.
   const dialogs = [];
@@ -220,6 +240,7 @@ async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log,
     watch,
     registry,
     dialogs,
+    policy,
     entry: { view: { webContents: contents } },
   };
 }
@@ -238,21 +259,42 @@ function createMacChromeAgent(
   const guardOptions = { resolveHost, resolveProxy, onBlocked, log };
   tabs.on("reset", () => open.clear());
 
+  // The agent's tabs, once guarded: a browser-level worker may open localhost only if all may.
+  const guarded = new Set();
+
   function remember(targetId, pending) {
     open.set(targetId, pending);
     pending.then(
-      (tab) => tab.page.once("detach", () => open.delete(targetId)),
+      (tab) => {
+        guarded.add(tab);
+        tab.page.once("detach", () => {
+          open.delete(targetId);
+          guarded.delete(tab);
+        });
+      },
       () => open.delete(targetId),
     );
     return pending;
   }
 
+  const workersMayUseLocalhost = () =>
+    guarded.size > 0 && [...guarded].every((tab) => tab.policy.allowLocalhost === true);
+
+  /** Follow the session's localhost rule for this action. */
+  function applyPolicy(tab, policy) {
+    tab.policy = policy;
+    tab.watch.setAllowLocalhost(policy.allowLocalhost);
+  }
+
   // A tab, or one of its frames or workers, the agent acts in: what it opens is the agent's too.
-  async function isAgentOpener(targetId) {
-    if (!targetId) return false;
-    if (open.has(targetId)) return true;
+  async function agentOpener(targetId) {
+    if (!targetId) return null;
     const tabsNow = await Promise.allSettled([...open.values()]);
-    return tabsNow.some((t) => t.status === "fulfilled" && t.value.watch.hasChildTarget(targetId));
+    for (const settled of tabsNow) {
+      const tab = settled.status === "fulfilled" ? settled.value : null;
+      if (tab && (tab.targetId === targetId || tab.watch.hasChildTarget(targetId))) return tab;
+    }
+    return null;
   }
 
   // Every new page starts paused (browser-level auto-attach): a pop-up an agent tab opened is
@@ -268,6 +310,7 @@ function createMacChromeAgent(
         {
           resolveHost,
           resolveProxy,
+          allowLocalhost: workersMayUseLocalhost,
           log,
           onRefused: (error) => refuseWorker(sessionId, targetInfo, error),
         },
@@ -277,7 +320,8 @@ function createMacChromeAgent(
     // Otherwise only a new target is held paused. Chrome also announces every session
     // attachToTarget makes (the agent's, the viewer's) here, and those must be left alone.
     if (!waitingForDebugger) return;
-    if (targetInfo?.type !== "page" || !(await isAgentOpener(targetInfo.openerId))) {
+    const opener = targetInfo?.type === "page" ? await agentOpener(targetInfo.openerId) : null;
+    if (!opener) {
       await connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId }).catch(() => {});
       await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
       return;
@@ -285,7 +329,11 @@ function createMacChromeAgent(
     let page;
     try {
       page = connection.adoptSession(sessionId, targetInfo.targetId);
-      await remember(targetInfo.targetId, guardAgentPage(page, { ...guardOptions, paused: true }));
+      // A pop-up follows its opener's localhost rule.
+      await remember(
+        targetInfo.targetId,
+        guardAgentPage(page, { ...guardOptions, paused: true, policy: opener.policy }),
+      );
     } catch (error) {
       // Fail closed: a pop-up that couldn't be held never runs.
       log(`Mac Chrome closed an agent pop-up it couldn't guard: ${error.message}`);
@@ -424,22 +472,37 @@ function createMacChromeAgent(
   }
   ready().catch(() => {});
 
-  async function tabFor(targetId) {
+  async function tabFor(targetId, policy) {
     await ready();
     let pending = open.get(targetId);
     if (!pending) {
       pending = remember(
         targetId,
-        connection.attachToTarget(targetId).then((page) => guardAgentPage(page, guardOptions)),
+        connection
+          .attachToTarget(targetId)
+          .then((page) => guardAgentPage(page, { ...guardOptions, policy })),
       );
     }
     return pending;
   }
 
-  async function agentTab(sessionId) {
+  /**
+   * The session's tab to act in, under this action's localhost rule. A page from the
+   * session's previous host's localhost is cleared, as the in-app browser clears its view:
+   * only a navigation may go on from there.
+   */
+  async function agentTab(sessionId, policy = NO_LOCALHOST, { navigating = false } = {}) {
     const targetId = await tabs.agentTab(sessionId);
-    const tab = await tabFor(targetId);
+    const tab = await tabFor(targetId, policy);
     tabs.markUsed(sessionId, targetId);
+    const hostChanged =
+      tab.policy.hostLocal &&
+      (!policy.hostLocal || policy.sourceHostId !== tab.policy.sourceHostId);
+    applyPolicy(tab, policy);
+    if (hostChanged) {
+      await tab.page.sendCommand("Page.navigate", { url: "about:blank" }).catch(() => {});
+      if (!navigating) throw new ActionRefusal(HOST_CHANGED_ERROR);
+    }
     // Headless Chrome throttles a hidden tab: a click there takes seconds, not a fraction of
     // one. Each session's tabs have their own window, so only its own tab (a pop-up) can hide
     // it, and it is brought to the front only then.
@@ -455,10 +518,10 @@ function createMacChromeAgent(
   }
 
   async function navigateTab(tab, url, deadlineAt) {
-    const refusal = agentNavigationRefusal(url);
-    if (refusal) return { ok: false, error: refusal };
+    const refusal = agentNavigationRefusal(url, tab.watch.allowLocalhost);
+    if (refusal) return refusedNavigation(refusal);
     const verdict = await tab.watch.verdictFor(url);
-    if (!verdict.ok) return { ok: false, error: verdict.error };
+    if (!verdict.ok) return refusedNavigation(verdict);
     live(deadlineAt);
     const answer = await tab.page.sendCommand("Page.navigate", { url });
     if (answer.errorText) {
@@ -499,7 +562,7 @@ function createMacChromeAgent(
     tabs.markUsed(sessionId, targetId);
   }
 
-  async function manageTabs(sessionId, args, deadlineAt) {
+  async function manageTabs(sessionId, args, deadlineAt, policy) {
     const current = await tabs.agentTab(sessionId);
     switch (args?.action ?? "list") {
       case "list":
@@ -518,17 +581,20 @@ function createMacChromeAgent(
       case "new": {
         const url = typeof args.url === "string" && args.url ? args.url : null;
         if (url) {
-          const refusal = agentNavigationRefusal(url);
-          if (refusal) return { ok: false, error: refusal };
-          const verdict = await (await agentTab(sessionId)).watch.verdictFor(url);
-          if (!verdict.ok) return { ok: false, error: verdict.error };
+          const refusal = agentNavigationRefusal(url, policy.allowLocalhost);
+          if (refusal) return refusedNavigation(refusal);
+          const tab = await agentTab(sessionId, policy, { navigating: true });
+          const verdict = await tab.watch.verdictFor(url);
+          if (!verdict.ok) return refusedNavigation(verdict);
         }
         live(deadlineAt);
         const targetId = await tabs.openTab(sessionId);
         choose(sessionId, targetId);
         if (url) {
           // The new tab itself, whatever the session showed before.
-          const navigated = await navigateTab(await tabFor(targetId), url, deadlineAt);
+          const opened = await tabFor(targetId, policy);
+          applyPolicy(opened, policy);
+          const navigated = await navigateTab(opened, url, deadlineAt);
           if (!navigated.ok) return navigated;
         }
         return { ok: true, data: { tab_id: targetId, ...(url ? { url } : {}) } };
@@ -569,7 +635,9 @@ function createMacChromeAgent(
         live(deadlineAt, EXPIRED_ERROR);
         return await fn(...args);
       } catch (error) {
-        if (error instanceof ExpiredError) return { ok: false, error: error.message };
+        if (error instanceof ExpiredError || error instanceof ActionRefusal) {
+          return { ok: false, error: error.message };
+        }
         throw error;
       }
     };
@@ -606,26 +674,29 @@ function createMacChromeAgent(
     return { ...result, notice: `The page showed ${shown}; the desktop dismissed it.` };
   }
 
-  async function screenshotAction(sessionId, { deadlineAt }) {
-    const tab = await agentTab(sessionId);
+  async function screenshotAction(sessionId, { deadlineAt, policy }) {
+    const tab = await agentTab(sessionId, policy);
     const refused = pageRefusal(tab);
     if (refused) return withDialogs(tab, { ok: false, error: refused });
     return withDialogs(tab, await screenshot(tab, deadlineAt));
   }
 
-  async function performAction(sessionId, action, params, { deadlineAt }) {
-    const tab = await agentTab(sessionId);
+  async function performAction(sessionId, action, params, { deadlineAt, policy }) {
+    // A history move is a navigation: it may leave a page from the previous host.
+    const tab = await agentTab(sessionId, policy, { navigating: HISTORY_ACTIONS.has(action) });
     return withDialogs(tab, await performInTab(tab, sessionId, action, params, deadlineAt));
   }
 
   return {
-    navigate: timed(async (sessionId, url, { deadlineAt }) => {
-      const tab = await agentTab(sessionId);
+    navigate: timed(async (sessionId, url, { deadlineAt, policy }) => {
+      const tab = await agentTab(sessionId, policy, { navigating: true });
       return withDialogs(tab, await navigateTab(tab, url, deadlineAt));
     }),
     screenshot: timed(screenshotAction),
     perform: timed(performAction),
-    tabs: timed((sessionId, args, { deadlineAt }) => manageTabs(sessionId, args, deadlineAt)),
+    tabs: timed((sessionId, args, { deadlineAt, policy = NO_LOCALHOST }) =>
+      manageTabs(sessionId, args, deadlineAt, policy),
+    ),
   };
 }
 

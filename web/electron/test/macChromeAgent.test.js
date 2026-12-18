@@ -27,7 +27,7 @@ const ADDRESSES = { "public.example": ["93.184.215.14"], "second.example": ["93.
 
 let nextAction = 1;
 
-function setup({ consentAnswers = [], executablePath, resolveProxy, launcher } = {}) {
+function setup({ consentAnswers = [], executablePath, resolveProxy, launcher, localhost } = {}) {
   const userDataPath = fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-agent-"));
   const browsers = [];
   const dialogs = [];
@@ -60,6 +60,7 @@ function setup({ consentAnswers = [], executablePath, resolveProxy, launcher } =
       return ADDRESSES[hostname] ?? [];
     },
     resolveProxy,
+    localhost,
   });
   const event = (url = `${SERVER}/c/abc`, trusted = true) => {
     const mainFrame = { url };
@@ -877,5 +878,130 @@ describe("macChrome agent IPC — leases, users and availability", () => {
     assert.equal(event.server, SERVER);
     assert.equal(event.sessionId, "s1");
     assert.equal(event.url, "http://192.168.1.1/admin");
+  });
+});
+
+describe("macChrome agent — localhost, by the in-app browser's rule", () => {
+  // main.js's hooks, stubbed: the session's host is this Mac ("mac"), an SSH host the user
+  // allowed ("devbox"), or another machine ("elsewhere").
+  function localhostHooks({ allowPreview = false } = {}) {
+    const calls = [];
+    return {
+      calls,
+      getAgentContextForEvent: (_event, opts) => ({
+        sourceHostId: opts?.sourceHostId ?? null,
+        ...(opts?.sourceHostId === "mac" ? { hostIsThisMachine: true } : {}),
+        ...(opts?.sourceHostId === "devbox" ? { hostIsSshPreview: true } : {}),
+      }),
+      allowsLocalhost: (_event, context) =>
+        context.hostIsThisMachine === true || context.hostIsSshPreview === true,
+      recoverAgentNavigationForEvent: async () => {
+        calls.push("recover");
+        return false;
+      },
+      requestPreviewHostForEvent: async () => {
+        calls.push("ask ssh");
+        return allowPreview;
+      },
+      requestTrustedRemoteHostForEvent: async () => {
+        calls.push("ask trust");
+        return false;
+      },
+      getAgentNavigationHintForEvent: () => "Trust the host in Settings, then retry.",
+    };
+  }
+  const hostOptions = (sourceHostId) => ({
+    sessionHostProtocol: 1,
+    sshPreviewProtocol: 1,
+    trustedRemotePreviewProtocol: 1,
+    sourceHostId,
+  });
+
+  it("opens this Mac's localhost, and an allowed SSH host's forwarded one", async () => {
+    const { agent, allow } = setup({ localhost: localhostHooks() });
+    await allow("s1");
+    await allow("s2");
+    for (const [sessionId, host] of [
+      ["s1", "mac"],
+      ["s2", "devbox"],
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one session at a time
+      const opened = await agent(sessionId, "navigate", {
+        url: "http://localhost:3000/",
+        hostOptions: hostOptions(host),
+      });
+      assert.deepEqual(opened, { ok: true }, host);
+      // oxlint-disable-next-line no-await-in-loop -- one session at a time
+      const snapshot = await agent(sessionId, "perform", {
+        action: "snapshot",
+        hostOptions: hostOptions(host),
+      });
+      assert.equal(snapshot.ok, true, host);
+    }
+  });
+
+  it("refuses another machine's session the Mac's localhost, recovering as the in-app browser does", async () => {
+    const hooks = localhostHooks();
+    const { agent, allow, browsers } = setup({ localhost: hooks });
+    await allow("s1");
+    const refused = await agent("s1", "navigate", {
+      url: "http://localhost:3000/",
+      hostOptions: hostOptions("elsewhere"),
+    });
+    assert.equal(refused.ok, false);
+    assert.match(refused.error, /localhost.*Trust the host in Settings, then retry\./);
+    assert.equal(refused.localhostBlocked, undefined, "not passed to the renderer");
+    assert.deepEqual(hooks.calls, ["recover", "ask ssh", "ask trust"]);
+    assert.equal(browsers[0].sent.filter((m) => m.method === "Page.navigate").length, 0);
+    // Other private addresses stay refused even for this Mac's own session.
+    const lan = await agent("s1", "navigate", {
+      url: "http://192.168.1.10/",
+      hostOptions: hostOptions("mac"),
+    });
+    assert.equal(lan.ok, false);
+  });
+
+  it("tells the renderer to check the session's host again once the user allows the preview", async () => {
+    const { agent, allow } = setup({ localhost: localhostHooks({ allowPreview: true }) });
+    await allow("s1");
+    const answer = await agent("s1", "navigate", {
+      url: "http://localhost:3000/",
+      hostOptions: hostOptions("elsewhere"),
+    });
+    assert.equal(answer.ok, false);
+    assert.equal(answer.retryWithFreshHost, true);
+    assert.match(answer.navigationRetryToken, /^[0-9a-f-]{36}$/);
+  });
+
+  it("clears a page from the session's previous host's localhost when its host changes", async () => {
+    const { agent, allow, browsers } = setup({ localhost: localhostHooks() });
+    await allow("s1");
+    assert.deepEqual(
+      await agent("s1", "navigate", {
+        url: "http://localhost:3000/",
+        hostOptions: hostOptions("mac"),
+      }),
+      { ok: true },
+    );
+    const moved = await agent("s1", "perform", {
+      action: "snapshot",
+      hostOptions: hostOptions("elsewhere"),
+    });
+    assert.deepEqual(moved, {
+      ok: false,
+      error: "Session host changed; the previous browser page is no longer available",
+    });
+    const blanked = browsers[0].sent.filter(
+      (m) => m.method === "Page.navigate" && m.params.url === "about:blank",
+    );
+    assert.equal(blanked.length, 1);
+    // A navigation goes on from there, under the new host's rule.
+    assert.deepEqual(
+      await agent("s1", "navigate", {
+        url: "https://public.example/",
+        hostOptions: hostOptions("elsewhere"),
+      }),
+      { ok: true },
+    );
   });
 });

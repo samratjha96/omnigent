@@ -9,7 +9,6 @@ const { CdpConnection } = require("../src/macChromeCdp");
 const {
   CHECKING_ERROR,
   MacChromeWatch,
-  UNCONNECTED_ERROR,
   UNGUARDED_ERROR,
   UNSEEN_ERROR,
 } = require("../src/macChromeWatch");
@@ -274,7 +273,7 @@ describe("macChromeWatch — every response, by where Chrome connected", () => {
       response: { url: "https://public.example/app.js" },
     });
     await tick();
-    assert.equal(watch.documentError(), UNCONNECTED_ERROR);
+    assert.match(watch.documentError(), /reported no connected address/);
 
     const unconnected = new FakeCdpBrowser({ ipFor: () => "" });
     const connection = new CdpConnection(unconnected.transport());
@@ -287,7 +286,7 @@ describe("macChromeWatch — every response, by where Chrome connected", () => {
     await blankPage.sendCommand("Page.navigate", { url: "https://public.example/" });
     await tick();
     await tick();
-    assert.equal(blankWatch.documentError(), UNCONNECTED_ERROR);
+    assert.match(blankWatch.documentError(), /reported no connected address/);
   });
 
   it("follows Chrome's own HSTS upgrade, which has no connection of its own", async () => {

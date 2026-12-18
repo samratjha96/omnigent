@@ -1225,6 +1225,42 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     });
   });
 
+  it("sends the session's host with each call, and retries a localhost preview once allowed", async () => {
+    getSessionSlim.mockImplementation(async (id: string) => ({
+      id,
+      hostId: "devbox-host",
+      parentSessionId: null,
+    }));
+    const { macChrome } = installMacChrome(true);
+    macChrome.agent
+      .mockResolvedValueOnce({
+        ok: false,
+        retryWithFreshHost: true,
+        navigationRetryToken: "retry-1",
+        error: "Localhost access allowed; refresh the session host before retrying.",
+      })
+      .mockResolvedValueOnce({ ok: true });
+    authenticatedFetch
+      .mockResolvedValueOnce(WON)
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "http://localhost:3000/" }, DEVICE));
+    expect(macChrome.agent).toHaveBeenCalledTimes(2);
+    const [first, retry] = macChrome.agent.mock.calls.map((call) => call[0]);
+    expect(first.hostOptions).toMatchObject({
+      sessionHostProtocol: 1,
+      sourceHostId: "devbox-host",
+    });
+    expect(retry.hostOptions).toMatchObject({
+      sourceHostId: "devbox-host",
+      navigationRetryToken: "retry-1",
+    });
+    expect(retry.step).toBe(first.step + 1);
+    expect(postedResult().result).toEqual({
+      ok: true,
+      data: { final_url: "http://localhost:3000/" },
+    });
+  });
+
   it("asks for consent only once it holds the action", async () => {
     const { macChrome } = installMacChrome(null, { ok: true, result: '{"title":"T"}' });
     authenticatedFetch
