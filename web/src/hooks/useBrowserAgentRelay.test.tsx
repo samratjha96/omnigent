@@ -1344,6 +1344,9 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     unsubscribe();
     // The Browser pane was skipped for a Mac run; the embedded one shows it after all.
     expect(fallbacks).toEqual(["navigate"]);
+    expect((postedResult().result as { notice?: string }).notice).toMatch(
+      /isn't set to run on this desktop's Mac Chrome now/,
+    );
     expect(claimBodies()).toEqual([
       JSON.stringify({ executor: "mac_chrome", device_id: DEVICE }),
       null,
@@ -1351,6 +1354,26 @@ describe("useBrowserAgentRelay — the desktop's Mac Chrome", () => {
     expect(macChrome.agent).not.toHaveBeenCalled();
     expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
     expect(postedResult().claim_token).toBe("tok_embedded");
+  });
+
+  it("tells the agent a shared session runs embedded, when the server refuses it the Mac's Chrome", async () => {
+    const { bridge, macChrome } = installMacChrome(true);
+    authenticatedFetch
+      .mockResolvedValueOnce(jsonResponse({ claimed: false, refused: "shared" }))
+      .mockResolvedValueOnce(jsonResponse({ claimed: true, claim_token: "tok_embedded" }))
+      .mockResolvedValue(jsonResponse({ resolved: true }));
+    await runAction(macEvent("navigate", { url: "https://example.com" }, DEVICE));
+    expect(macChrome.agent).not.toHaveBeenCalled();
+    expect(bridge.browserOpenOrNavigate).toHaveBeenCalled();
+    expect(postedResult()).toEqual({
+      result: {
+        ok: true,
+        data: { final_url: "https://example.com" },
+        notice:
+          "Ran in the desktop's embedded browser, not the session owner's Mac Chrome: only a session its owner doesn't share runs on the owner's Mac Chrome.",
+      },
+      claim_token: "tok_embedded",
+    });
   });
 
   it("offers an unbound session's owner the Mac's Chrome for later actions, then binds it", async () => {

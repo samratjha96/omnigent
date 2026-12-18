@@ -394,6 +394,7 @@ async function claimAction(
   conversationId: string,
   actionId: string,
   executor?: { executor: "mac_chrome"; device_id: string },
+  onRefused?: (reason: string) => void,
 ): Promise<string | null> {
   try {
     const resp = await authenticatedFetch(
@@ -408,13 +409,31 @@ async function claimAction(
       },
     );
     if (!resp.ok) return null;
-    const body = (await resp.json()) as { claimed?: boolean; claim_token?: string };
+    const body = (await resp.json()) as {
+      claimed?: boolean;
+      claim_token?: string;
+      refused?: string;
+    };
     if (body?.claimed && typeof body.claim_token === "string") return body.claim_token;
+    if (typeof body?.refused === "string") onRefused?.(body.refused);
     return null;
   } catch (e) {
     console.warn("[browser-relay] claim failed", e);
     return null;
   }
+}
+
+/** Why the server didn't let the session's Mac Chrome run an action, for the agent. */
+export function macChromeRefusalNotice(reason: string): string {
+  const why =
+    reason === "shared" || reason === "not_private" || reason === "not_owner"
+      ? "only a session its owner doesn't share runs on the owner's Mac Chrome"
+      : reason === "turned_off"
+        ? "the server has the Mac's Chrome turned off"
+        : reason === "binding_changed" || reason === "wrong_device" || reason === "not_bound"
+          ? "the session isn't set to run on this desktop's Mac Chrome now"
+          : `the server didn't allow it (${reason})`;
+  return `Ran in the desktop's embedded browser, not the session owner's Mac Chrome: ${why}.`;
 }
 
 /**
@@ -604,6 +623,8 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       const boundHere = mac !== null && deviceId !== null && evt.boundDevice === deviceId;
       // Already known not to run here (a saved "Don't Allow", no Chrome): decline, run embedded.
       let declined = false;
+      // Why the server refused this desktop's Mac claim, if it did: the agent hears it.
+      let macRefusal: string | null = null;
       if (mac && deviceId && boundHere) {
         const saved = await mac.consent(sourceConversationId, "get").catch(() => null);
         declined =
@@ -612,10 +633,14 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
         if (declined) await declineMacChromeClaim(sourceConversationId, evt.actionId, deviceId);
       }
       if (mac && deviceId && boundHere && !declined) {
-        const macToken = await claimAction(sourceConversationId, evt.actionId, {
-          executor: "mac_chrome",
-          device_id: deviceId,
-        });
+        const macToken = await claimAction(
+          sourceConversationId,
+          evt.actionId,
+          { executor: "mac_chrome", device_id: deviceId },
+          (reason) => {
+            macRefusal = reason;
+          },
+        );
         if (macToken) {
           // Asked once the action is held: the server waits only a moment for a claim.
           const allowed =
@@ -685,7 +710,7 @@ export function useBrowserAgentRelay(conversationId: string | null | undefined):
       if (!claimToken) return;
       // Routed, but run embedded here: declined, the Mac claim refused, or another desktop's.
       if (routedByRelay(evt)) noteEmbeddedFallback(sourceConversationId, evt.action);
-      await runEmbedded(claimToken);
+      await runEmbedded(claimToken, macRefusal ? macChromeRefusalNotice(macRefusal) : undefined);
       // A session no desktop runs yet: offer this one, for its later actions.
       if (mac && deviceId && evt.boundDevice == null)
         void offerMacChrome(mac, sourceConversationId, deviceId);

@@ -14,10 +14,20 @@
 //   withheld from the agent. The cache and service workers are bypassed so every
 //   response reports where Chrome connected for it.
 //
-// What it can't stop: a WebSocket isn't interceptable, so one to a refused
-// address is only detected (its page is withheld), not prevented; nor is a
-// DNS answer that changes between the check and the connection. Chrome's Local
-// Network Access is what keeps a public page from reaching private addresses.
+// Accepted residuals, for which it relies on Chrome's Local Network Access
+// checks (a public page can't reach private or local addresses without them):
+// - a WebSocket isn't interceptable, so one to a refused address is only
+//   detected (its page is withheld), not prevented;
+// - a DNS answer that changes between the check and the connection;
+// - a new worker's or frame's responses before its Network.enable reply go
+//   unjudged (a paused one answers only once running), though its requests
+//   are held;
+// - a worker's refusal withholds its origin's agent tabs, not a tab that only
+//   embeds that origin in a frame.
+// Mac Chrome never launches with those checks off: its command line never
+// sets them, and macChrome.js drops any chrome://flags entry for them before
+// each launch. Chrome has no DevTools query for whether a feature is on, so
+// that is ensured rather than read back; an admin's Chrome policy is Chrome's.
 
 const {
   checkAgentNavigation,
