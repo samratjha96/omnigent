@@ -81,6 +81,35 @@ function setup({ consentAnswers = [], executablePath, resolveProxy, launcher, lo
   return { host, invoke, agent, allow, browsers, dialogs, event, userDataPath };
 }
 
+/** A page's worker Chrome announces at browser level: paused if new, else already running. */
+function announceWorker(
+  browser,
+  sid,
+  { type = "service_worker", url = "https://public.example/sw.js", running = false } = {},
+) {
+  browser.sessions.set(sid, {
+    targetId: `${sid}-T`,
+    child: true,
+    type,
+    resumed: running,
+    stalled: false,
+    waiting: [],
+  });
+  browser.emit({
+    method: "Target.attachedToTarget",
+    params: {
+      sessionId: sid,
+      targetInfo: { targetId: `${sid}-T`, type, url },
+      waitingForDebugger: !running,
+    },
+  });
+}
+
+const tick = () =>
+  new Promise((resolve) => {
+    setImmediate(resolve);
+  });
+
 describe("macChrome agent IPC — who may use it", () => {
   it("answers only a server window's own page", async () => {
     const { invoke, event } = setup();
@@ -315,7 +344,8 @@ describe("macChrome agent — actions in the session's own tabs", () => {
 });
 
 describe("macChrome agent — pop-ups an agent's click opens", () => {
-  const tick = () =>
+  // Long enough for a pop-up's guard to settle.
+  const settle = () =>
     new Promise((resolve) => {
       setTimeout(resolve, 20);
     });
@@ -337,7 +367,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     for (const url of ["http://127.0.0.1:8080/form-post", "http://localhost:3000/link-blank"]) {
       browser.openPopup(opener.targetId, url);
       // oxlint-disable-next-line no-await-in-loop -- one pop-up at a time
-      await tick();
+      await settle();
     }
     assert.deepEqual(browser.unguardedRequests, []);
     assert.deepEqual(decisions, ["Fetch.failRequest", "Fetch.failRequest"]);
@@ -352,7 +382,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       (page) => page.url === "https://public.example/",
     );
     const popup = browser.openPopup(opener.targetId, "https://second.example/");
-    await tick();
+    await settle();
     assert.deepEqual(browser.unguardedRequests, []);
     assert.equal(popup.url, "https://second.example/");
     const listed = await agent("s1", "tabs", { params: { action: "list" } });
@@ -396,9 +426,9 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
         },
       });
       // oxlint-disable-next-line no-await-in-loop -- one worker at a time
-      await tick();
+      await settle();
       // oxlint-disable-next-line no-await-in-loop -- one worker at a time
-      await tick();
+      await settle();
       const methods = browser.commands(sid).map((m) => m.method);
       assert.deepEqual(
         methods,
@@ -421,30 +451,6 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     }
   });
 
-  /** A page's worker Chrome announces at browser level: paused if new, else already running. */
-  function announceWorker(
-    browser,
-    sid,
-    { type = "service_worker", url = "https://public.example/sw.js", running = false } = {},
-  ) {
-    browser.sessions.set(sid, {
-      targetId: `${sid}-T`,
-      child: true,
-      type,
-      resumed: running,
-      stalled: false,
-      waiting: [],
-    });
-    browser.emit({
-      method: "Target.attachedToTarget",
-      params: {
-        sessionId: sid,
-        targetInfo: { targetId: `${sid}-T`, type, url },
-        waitingForDebugger: !running,
-      },
-    });
-  }
-
   it("closes a worker already running when the agent started, and withholds its origin", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
@@ -454,8 +460,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     const [browser] = browsers;
     // Chrome doesn't hold a running worker's requests, so nothing is enabled on it.
     announceWorker(browser, "RUNNING", { type: "shared_worker", running: true });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     assert.deepEqual(browser.commands("RUNNING"), []);
     assert.ok(
       browser.sent.some(
@@ -475,8 +481,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     await agent("s2", "navigate", { url: "https://second.example/" });
     const [browser] = browsers;
     announceWorker(browser, "SHARED", { type: "shared_worker" });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     // The worker's fetch connected to a private address (a DNS answer that changed after the check).
     browser.emit({
       method: "Network.responseReceived",
@@ -486,8 +492,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       },
       sessionId: "SHARED",
     });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     const refused = await agent("s1", "perform", { action: "snapshot" });
     assert.equal(refused.ok, false);
     assert.match(refused.error, /shared_worker this page uses got something/);
@@ -504,7 +510,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     );
     // Gone, it feeds no new document; the page it may have fed stays withheld until it reloads.
     browser.emit({ method: "Target.detachedFromTarget", params: { sessionId: "SHARED" } });
-    await tick();
+    await settle();
     assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, false);
     assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/again" }), {
       ok: true,
@@ -512,7 +518,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, true);
   });
 
-  it("stops a service worker already running when the agent started, then lets its site be seen", async () => {
+  it("stops a service worker that ran before the hold, and keeps its site withheld for the run", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
     await agent("s1", "navigate", { url: "https://second.example/" });
@@ -520,25 +526,109 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     const scriptURL = "https://public.example/sw.js";
     browser.serviceWorkers.push({ versionId: "7", scriptURL, runningStatus: "running" });
     announceWorker(browser, "RUNNING-SW", { url: scriptURL, running: true });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     // Detached first: while attached, Chrome keeps it running and restarts it on that session.
     const detach = browser.sent.findIndex(
       (m) => m.method === "Target.detachFromTarget" && m.params.sessionId === "RUNNING-SW",
     );
+    // Chrome lists its versions only after ServiceWorker.enable's reply.
+    await new Promise((resolve) => {
+      setTimeout(resolve, 50);
+    });
     const stop = browser.sent.findIndex((m) => m.method === "ServiceWorker.stopWorker");
     assert.ok(detach >= 0 && stop > detach, "detached, then stopped");
     assert.equal(browser.sent[stop].params.versionId, "7");
-    // Its stop lands a few turns later.
-    await [1, 2, 3, 4].reduce((before) => before.then(tick), Promise.resolve());
+    assert.equal(browser.serviceWorkers[0].runningStatus, "stopped");
+    // Chrome never holds that version's requests, even restarted: its site stays withheld.
     assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/app" }), {
       ok: true,
     });
+    const refused = await agent("s1", "perform", { action: "snapshot" });
+    assert.match(refused.error, /service_worker this page uses was running/);
+  });
+
+  it("waits for Chrome's list of service worker versions before it calls one stopped", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    browser.serviceWorkerSnapshotDelayMs = 100;
+    const scriptURL = "https://public.example/sw.js";
+    browser.serviceWorkers.push({ versionId: "9", scriptURL, runningStatus: "running" });
+    // A held worker that gets something the agent may not see is stopped, then released.
+    announceWorker(browser, "HELD-SW", { url: scriptURL });
+    await settle();
+    await settle();
+    browser.emit({
+      method: "Network.responseReceived",
+      params: {
+        type: "Fetch",
+        response: { url: "https://public.example/x", remoteIPAddress: "10.0.0.5" },
+      },
+      sessionId: "HELD-SW",
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 40);
+    });
     assert.equal(
-      (await agent("s1", "perform", { action: "snapshot" })).ok,
-      true,
-      "seen once it stopped",
+      browser.sent.some((m) => m.method === "ServiceWorker.stopWorker"),
+      false,
+      "nothing known yet",
     );
+    await agent("s1", "navigate", { url: "https://public.example/app" });
+    assert.match(
+      (await agent("s1", "perform", { action: "snapshot" })).error,
+      /service_worker this page uses got something/,
+      "still withheld before Chrome's list came",
+    );
+    await new Promise((resolve) => {
+      setTimeout(resolve, 150);
+    });
+    assert.ok(browser.sent.some((m) => m.method === "ServiceWorker.stopWorker"));
+    // Stopped, it feeds no new document.
+    assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/again" }), {
+      ok: true,
+    });
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, true);
+  });
+
+  it("stops every worker when Chrome's list of versions doesn't come", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    browser.serviceWorkerSnapshotDelayMs = null;
+    browser.serviceWorkers.push({
+      versionId: "10",
+      scriptURL: "https://public.example/sw.js",
+      runningStatus: "running",
+    });
+    announceWorker(browser, "HELD-SW2", { url: "https://public.example/sw.js" });
+    await settle();
+    await settle();
+    browser.emit({
+      method: "Network.responseReceived",
+      params: {
+        type: "Fetch",
+        response: { url: "https://public.example/x", remoteIPAddress: "10.0.0.5" },
+      },
+      sessionId: "HELD-SW2",
+    });
+    await new Promise((resolve) => {
+      setTimeout(resolve, 1300);
+    });
+    assert.ok(browser.sent.some((m) => m.method === "ServiceWorker.stopAllWorkers"));
+    assert.equal(browser.serviceWorkers[0].runningStatus, "stopped");
+  });
+
+  it("puts the agent's hold on a Chrome connection before anything else uses it", async () => {
+    const { host, browsers } = setup();
+    await host.tabsFor(host.ownerForServer(SERVER));
+    const browserCommands = browsers[0].sent.filter((m) => !m.sessionId).map((m) => m.method);
+    const attach = browserCommands.indexOf("Target.setAutoAttach");
+    assert.ok(attach >= 0, "the hold is on with no agent action yet");
+    assert.ok(attach < browserCommands.indexOf("Target.setDiscoverTargets"), "before the tabs");
   });
 
   it("keeps a service worker's site withheld while it won't stop", async () => {
@@ -554,8 +644,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       stuck: true,
     });
     announceWorker(browser, "STUCK-SW", { url: scriptURL, running: true });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/app" }), {
       ok: true,
     });
@@ -573,7 +663,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
       type: "alert",
       message: "Hi there",
     });
-    await tick();
+    await settle();
     const handled = browser.sent.find((m) => m.method === "Page.handleJavaScriptDialog");
     assert.deepEqual(handled.params, { accept: false });
     const snapshot = await agent("s1", "perform", { action: "snapshot" });
@@ -608,8 +698,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
         waitingForDebugger: true,
       },
     });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     assert.ok(
       !browser.commands("BW-FAIL").some((m) => m.method === "Runtime.runIfWaitingForDebugger"),
     );
@@ -638,8 +728,8 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
         waitingForDebugger: true,
       },
     });
-    await tick();
-    await tick();
+    await settle();
+    await settle();
     assert.ok(browser.commands("EXT1").some((m) => m.method === "Runtime.runIfWaitingForDebugger"));
     assert.ok(
       browser.sent.some(
@@ -670,7 +760,7 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     await agent("s1", "navigate", { url: "https://public.example/" });
     const [browser] = browsers;
     const page = browser.openPopup(undefined, "https://second.example/");
-    await tick();
+    await settle();
     assert.equal(page.paused, false);
     assert.equal(page.url, "https://second.example/");
   });
@@ -971,6 +1061,105 @@ describe("macChrome agent — localhost, by the in-app browser's rule", () => {
     assert.equal(answer.ok, false);
     assert.equal(answer.retryWithFreshHost, true);
     assert.match(answer.navigationRetryToken, /^[0-9a-f-]{36}$/);
+  });
+
+  it("asks the localhost rule for every request, so a host no longer allowed is refused at once", async () => {
+    const hooks = localhostHooks();
+    let trusted = true;
+    hooks.allowsLocalhost = (_event, context) => trusted && context.hostIsSshPreview === true;
+    const { agent, allow, browsers } = setup({ localhost: hooks });
+    await allow("s1");
+    assert.deepEqual(
+      await agent("s1", "navigate", {
+        url: "http://localhost:3000/",
+        hostOptions: hostOptions("devbox"),
+      }),
+      { ok: true },
+    );
+    const [browser] = browsers;
+    const tab = [...browser.targets.values()].find((p) => p.url === "http://localhost:3000/");
+    assert.equal(
+      (await browser.request(tab.targetId, "http://localhost:3000/poll")).method,
+      "Fetch.continueRequest",
+    );
+    // The user removes the host: the page's next request is refused, with no agent action between.
+    trusted = false;
+    assert.equal(
+      (await browser.request(tab.targetId, "http://localhost:3000/poll")).method,
+      "Fetch.failRequest",
+    );
+  });
+
+  it("lets a worker open localhost only for its own origin's pages, and only while they may", async () => {
+    const hooks = localhostHooks();
+    let trusted = true;
+    hooks.allowsLocalhost = (_event, context) => trusted && context.hostIsThisMachine === true;
+    const { agent, allow, browsers } = setup({ localhost: hooks });
+    await allow("s1");
+    await allow("s2");
+    await agent("s1", "navigate", {
+      url: "http://localhost:3000/",
+      hostOptions: hostOptions("mac"),
+    });
+    // Another session's page, which may not open localhost, doesn't change this worker's rule.
+    await agent("s2", "navigate", {
+      url: "https://public.example/",
+      hostOptions: hostOptions("elsewhere"),
+    });
+    const [browser] = browsers;
+    announceWorker(browser, "DEV-SW", { url: "http://localhost:3000/sw.js" });
+    announceWorker(browser, "OTHER-SW", { url: "https://other.example/sw.js" });
+    await tick();
+    await tick();
+    const ask = async (sid, url) =>
+      (await browser.request(`${sid}-T`, url, { sessionId: sid })).method;
+    assert.equal(await ask("DEV-SW", "http://localhost:3000/api"), "Fetch.continueRequest");
+    assert.equal(
+      await ask("OTHER-SW", "http://localhost:3000/api"),
+      "Fetch.failRequest",
+      "no page of its own",
+    );
+    trusted = false;
+    assert.equal(await ask("DEV-SW", "http://localhost:3000/api"), "Fetch.failRequest", "at once");
+  });
+
+  it("keeps refusing a tab whose previous host's page it couldn't clear", async () => {
+    const { agent, allow, browsers } = setup({ localhost: localhostHooks() });
+    await allow("s1");
+    await agent("s1", "navigate", {
+      url: "http://localhost:3000/",
+      hostOptions: hostOptions("mac"),
+    });
+    const [browser] = browsers;
+    browser.failNavigationTo = "about:blank";
+    const moved = await agent("s1", "perform", {
+      action: "snapshot",
+      hostOptions: hostOptions("elsewhere"),
+    });
+    assert.deepEqual(moved, { ok: false, error: "Unable to clear the previous browser page" });
+    const again = await agent("s1", "perform", {
+      action: "snapshot",
+      hostOptions: hostOptions("elsewhere"),
+    });
+    assert.deepEqual(again, {
+      ok: false,
+      error: "The previous browser page is no longer available",
+    });
+    // Its localhost is off meanwhile, whatever the host.
+    const tab = [...browser.targets.values()].find((p) => p.url === "http://localhost:3000/");
+    assert.equal(
+      (await browser.request(tab.targetId, "http://localhost:3000/x")).method,
+      "Fetch.failRequest",
+    );
+    // Once Chrome can clear it, a navigation goes on from the blank page.
+    browser.failNavigationTo = null;
+    assert.deepEqual(
+      await agent("s1", "navigate", {
+        url: "https://public.example/",
+        hostOptions: hostOptions("elsewhere"),
+      }),
+      { ok: true },
+    );
   });
 
   it("clears a page from the session's previous host's localhost when its host changes", async () => {

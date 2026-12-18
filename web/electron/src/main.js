@@ -4804,7 +4804,6 @@ function hardenAgentPartition(partition, win, canPrompt, getAnchorBounds) {
 // the registry attribute each request to its view.
 const guardedAgentSessions = new WeakSet();
 
-/** Enforce the agent network policy on documents, subresources, and workers. */
 /**
  * Whether an agent's page in `win` may open localhost: the session's host is this Mac, an
  * Arca host, a trusted remote host or an allowed SSH preview host. The in-app browser's rule,
@@ -4833,6 +4832,7 @@ function windowAllowsLocalhost(win, context) {
   );
 }
 
+/** Enforce the agent network policy on documents, subresources, and workers. */
 function guardAgentPartitionRequests(partition, registry) {
   const ses = session.fromPartition(partition);
   if (guardedAgentSessions.has(ses)) return;

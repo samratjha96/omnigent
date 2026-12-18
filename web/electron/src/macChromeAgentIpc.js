@@ -78,7 +78,15 @@ function registerMacChromeAgentIpc(
   function localhostPolicy(event, hostOptions) {
     const context = localhost.getAgentContextForEvent?.(event, hostOptions) ?? {};
     return {
-      allowLocalhost: localhost.allowsLocalhost?.(event, context) === true,
+      // Asked again for every request and response, as the in-app browser asks per request: a
+      // trusted host the user removes, or a window that closes, stops localhost at once.
+      allowsLocalhost: () => {
+        try {
+          return localhost.allowsLocalhost?.(event, context) === true;
+        } catch {
+          return false;
+        }
+      },
       sourceHostId: typeof context.sourceHostId === "string" ? context.sourceHostId : null,
       hostLocal: hasHostLocalAccess(context),
     };
@@ -171,8 +179,7 @@ function registerMacChromeAgentIpc(
   // Claims seen, by server, session and action: the deadline their first step fixed and their last step.
   const claims = new Map();
 
-  async function agentFor(owner, server) {
-    const { connection, tabs } = await host.tabsFor(owner, server);
+  function agentOn(connection, tabs, server) {
     let agent = agents.get(connection);
     if (!agent) {
       agent = createMacChromeAgent(connection, tabs, {
@@ -190,6 +197,15 @@ function registerMacChromeAgentIpc(
       agents.set(connection, agent);
     }
     return agent;
+  }
+
+  // The agent takes each Chrome connection as it opens: a service worker Chrome started before
+  // its hold can't be held later, even after a restart, so nothing may run before it.
+  host.events.on("connection", ({ connection, tabs, server }) => agentOn(connection, tabs, server));
+
+  async function agentFor(owner, server) {
+    const { connection, tabs } = await host.tabsFor(owner);
+    return agentOn(connection, tabs, server);
   }
 
   /** The deadline this step of a claim runs to, or null when it already ran: steps only go forward. */

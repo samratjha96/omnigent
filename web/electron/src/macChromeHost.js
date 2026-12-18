@@ -66,6 +66,8 @@ function createMacChromeHost({
   }
 
   const usersByServer = new Map();
+  // Each owner's server, for the `connection` event.
+  const serverOfOwner = new WeakMap();
 
   /** The Mac Chrome for one user of a server: each signed-in account has its own profile. */
   function ownerForServer(server, user = "local") {
@@ -84,7 +86,9 @@ function createMacChromeHost({
       }
       users.add(user);
     }
-    return owners.get({ server, user });
+    const owner = owners.get({ server, user });
+    serverOfOwner.set(owner, server);
+    return owner;
   }
 
   /** The Mac Chrome of the sender's server, for the user its page is signed in as. */
@@ -99,13 +103,18 @@ function createMacChromeHost({
     return fs.existsSync(executable) ? { ok: true } : { ok: false, reason: "chrome_not_installed" };
   }
 
-  /** The running Chrome's connection and its tab ownership, launching Chrome if needed. */
+  /**
+   * The running Chrome's connection and its tab ownership, launching Chrome if needed. A new
+   * connection is announced (`connection`) before anything else uses it, so the agent's hold
+   * on new pages and workers is on before the viewer or the user loads a page.
+   */
   async function tabsFor(owner) {
     const connection = await owner.ensure();
     let tabs = tabsByConnection.get(connection);
     if (!tabs) {
       tabs = new MacChromeTabs(connection, { log });
       tabsByConnection.set(connection, tabs);
+      events.emit("connection", { connection, tabs, server: serverOfOwner.get(owner) });
     }
     await tabs.start();
     return { connection, tabs };

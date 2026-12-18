@@ -21,6 +21,8 @@ const SCREENSHOT_QUALITY = 80;
 const SCREENSHOT_MAX_SIDE = 1568;
 // A service worker stops in milliseconds; one that doesn't by then stays withheld.
 const WORKER_STOP_TIMEOUT_MS = 3000;
+// Chrome's first list of service worker versions comes in milliseconds after ServiceWorker.enable.
+const WORKER_SNAPSHOT_WAIT_MS = 1000;
 // A page whose script is stuck (an open alert) answers nothing; it is brought to the front.
 const VISIBILITY_TIMEOUT_MS = 300;
 const TAB_GONE_ERROR = "the tab closed before the page loaded; Chrome may have stopped";
@@ -182,8 +184,16 @@ function refusedNavigation(verdict) {
 }
 
 // Where the session's host may open localhost, for one action; none by default.
-const NO_LOCALHOST = Object.freeze({ allowLocalhost: false, sourceHostId: null, hostLocal: false });
+const NO_LOCALHOST = Object.freeze({
+  allowsLocalhost: () => false,
+  sourceHostId: null,
+  hostLocal: false,
+});
 const HOST_CHANGED_ERROR = "Session host changed; the previous browser page is no longer available";
+const REVOKED_ERROR = "The previous browser page is no longer available";
+const CLEAR_FAILED_ERROR = "Unable to clear the previous browser page";
+// Long enough for about:blank to commit; a tab that can't is left refusing.
+const CLEAR_TIMEOUT_MS = 5000;
 
 class ActionRefusal extends Error {}
 
@@ -195,7 +205,7 @@ async function guardAgentPage(
   const targetId = page.targetId;
   const contents = new MacChromePageContents(page);
   const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
-  watch.setAllowLocalhost(policy.allowLocalhost);
+  watch.setAllowLocalhost(policy.allowsLocalhost);
   // An open dialog stops the page's script, so every action would wait out its time: each is
   // dismissed (a "leave this page?" accepted), and the agent hears what the page showed.
   const dialogs = [];
@@ -259,7 +269,7 @@ function createMacChromeAgent(
   const guardOptions = { resolveHost, resolveProxy, onBlocked, log };
   tabs.on("reset", () => open.clear());
 
-  // The agent's tabs, once guarded: a browser-level worker may open localhost only if all may.
+  // The agent's tabs, once guarded.
   const guarded = new Set();
 
   function remember(targetId, pending) {
@@ -277,13 +287,21 @@ function createMacChromeAgent(
     return pending;
   }
 
-  const workersMayUseLocalhost = () =>
-    guarded.size > 0 && [...guarded].every((tab) => tab.policy.allowLocalhost === true);
+  /**
+   * Whether a browser-level worker of `workerUrl`'s origin may open localhost now: its clients
+   * are that origin's pages, so only if some agent tab shows that origin and every one that
+   * does may. With none it may not, as a worker in a partition with no agent view in-app.
+   */
+  function workerMayUseLocalhost(workerUrl) {
+    const origin = originOf(workerUrl);
+    const clients = [...guarded].filter((tab) => originOf(tab.contents.getURL()) === origin);
+    return clients.length > 0 && clients.every((tab) => tab.watch.localhostAllowed());
+  }
 
-  /** Follow the session's localhost rule for this action. */
+  /** Follow the session's localhost rule from this action on, asked live; none while revoked. */
   function applyPolicy(tab, policy) {
     tab.policy = policy;
-    tab.watch.setAllowLocalhost(policy.allowLocalhost);
+    tab.watch.setAllowLocalhost(() => !tab.revoked && policy.allowsLocalhost() === true);
   }
 
   // A tab, or one of its frames or workers, the agent acts in: what it opens is the agent's too.
@@ -310,9 +328,10 @@ function createMacChromeAgent(
         {
           resolveHost,
           resolveProxy,
-          allowLocalhost: workersMayUseLocalhost,
+          allowLocalhost: () => workerMayUseLocalhost(targetInfo.url),
           log,
-          onRefused: (error) => refuseWorker(sessionId, targetInfo, error),
+          onRefused: (error) =>
+            refuseWorker(sessionId, targetInfo, error, { running: !waitingForDebugger }),
         },
       );
       return;
@@ -358,11 +377,14 @@ function createMacChromeAgent(
     }
   }
 
-  function refuseWorker(sessionId, targetInfo, error) {
+  function refuseWorker(sessionId, targetInfo, error, { running = false } = {}) {
     const origin = originOf(targetInfo.url);
     if (!origin) return;
     const serviceWorker = targetInfo.type === "service_worker";
-    // A shared worker's refusal ends with its session; a service worker's once it has stopped.
+    // A shared worker's refusal ends with its session; a held service worker's once it has
+    // stopped. One that was running before the hold stays refused for this Chrome's run:
+    // Chrome never holds that version's requests, restarted or not (checked on real Chrome).
+    const forThisRun = serviceWorker && running;
     refusedWorkers.set(sessionId, { origin, error, untilStopped: serviceWorker });
     void Promise.allSettled([...open.values()]).then((tabsNow) => {
       for (const settled of tabsNow) {
@@ -372,8 +394,9 @@ function createMacChromeAgent(
     });
     const end = serviceWorker
       ? stopServiceWorker(sessionId, targetInfo.url).then((stopped) => {
-          if (stopped) refusedWorkers.delete(sessionId);
-          else log(`Mac Chrome couldn't stop a service worker; ${origin} stays withheld`);
+          if (stopped && !forThisRun) refusedWorkers.delete(sessionId);
+          else if (!stopped)
+            log(`Mac Chrome couldn't stop a service worker; ${origin} stays withheld`);
         })
       : connection.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
     ending.add(end);
@@ -399,15 +422,22 @@ function createMacChromeAgent(
     }
     try {
       const running = new Set();
-      let enabled = false;
+      // Whether Chrome's snapshot named this worker's script: until then, nothing is known stopped.
+      let seen = false;
       let settle;
       const stopped = new Promise((resolve) => {
         settle = resolve;
       });
+      let snapshotArrived;
+      const snapshot = new Promise((resolve) => {
+        snapshotArrived = resolve;
+      });
       page.on("message", (_event, method, params) => {
         if (method !== "ServiceWorker.workerVersionUpdated") return;
+        snapshotArrived();
         for (const version of params.versions ?? []) {
           if (version.scriptURL !== scriptUrl) continue;
+          seen = true;
           if (version.runningStatus === "stopped") {
             running.delete(version.versionId);
           } else if (!running.has(version.versionId)) {
@@ -415,11 +445,16 @@ function createMacChromeAgent(
             void page.sendCommand("ServiceWorker.stopWorker", { versionId: version.versionId });
           }
         }
-        if (enabled && running.size === 0) settle(true);
+        if (seen && running.size === 0) settle(true);
       });
       await page.sendCommand("ServiceWorker.enable");
-      enabled = true;
-      if (running.size === 0) settle(true);
+      // Chrome lists the versions after its reply, so an empty list right now means nothing.
+      await withTimeout(snapshot, WORKER_SNAPSHOT_WAIT_MS, "").catch(() => {});
+      if (!seen) {
+        // Not named (or no snapshot in time): stop every worker rather than assume this one did.
+        await page.sendCommand("ServiceWorker.stopAllWorkers");
+        return true;
+      }
       return await withTimeout(stopped, WORKER_STOP_TIMEOUT_MS, "").catch(() => false);
     } catch {
       return false;
@@ -487,6 +522,30 @@ function createMacChromeAgent(
   }
 
   /**
+   * Clear a tab's page from the session's previous host, as the in-app browser's
+   * revokeAgentView does: refused from the start, and released only once about:blank has
+   * loaded; whether it did. Its watch records the blank page as the tab's document then.
+   */
+  async function clearTab(tab) {
+    tab.revoked = true;
+    try {
+      const answer = await tab.page.sendCommand("Page.navigate", { url: "about:blank" });
+      if (answer.errorText) return false;
+      const deadlineAt = Date.now() + CLEAR_TIMEOUT_MS;
+      const loaded = answer.loaderId
+        ? await tab.contents.loaded(answer.loaderId, deadlineAt)
+        : await tab.contents.settled(deadlineAt);
+      if (!loaded || tab.contents.isDestroyed() || tab.contents.getURL() !== "about:blank") {
+        return false;
+      }
+      tab.revoked = false;
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
    * The session's tab to act in, under this action's localhost rule. A page from the
    * session's previous host's localhost is cleared, as the in-app browser clears its view:
    * only a navigation may go on from there.
@@ -498,11 +557,15 @@ function createMacChromeAgent(
     const hostChanged =
       tab.policy.hostLocal &&
       (!policy.hostLocal || policy.sourceHostId !== tab.policy.sourceHostId);
-    applyPolicy(tab, policy);
-    if (hostChanged) {
-      await tab.page.sendCommand("Page.navigate", { url: "about:blank" }).catch(() => {});
+    // A tab still showing an uncleared page refuses everything but a navigation, which clears it.
+    if (hostChanged || tab.revoked) {
+      if (!navigating && tab.revoked) throw new ActionRefusal(REVOKED_ERROR);
+      const cleared = await clearTab(tab);
+      if (!cleared) throw new ActionRefusal(CLEAR_FAILED_ERROR);
+      applyPolicy(tab, policy);
       if (!navigating) throw new ActionRefusal(HOST_CHANGED_ERROR);
     }
+    applyPolicy(tab, policy);
     // Headless Chrome throttles a hidden tab: a click there takes seconds, not a fraction of
     // one. Each session's tabs have their own window, so only its own tab (a pop-up) can hide
     // it, and it is brought to the front only then.
@@ -518,7 +581,7 @@ function createMacChromeAgent(
   }
 
   async function navigateTab(tab, url, deadlineAt) {
-    const refusal = agentNavigationRefusal(url, tab.watch.allowLocalhost);
+    const refusal = agentNavigationRefusal(url, tab.watch.localhostAllowed());
     if (refusal) return refusedNavigation(refusal);
     const verdict = await tab.watch.verdictFor(url);
     if (!verdict.ok) return refusedNavigation(verdict);
@@ -581,7 +644,7 @@ function createMacChromeAgent(
       case "new": {
         const url = typeof args.url === "string" && args.url ? args.url : null;
         if (url) {
-          const refusal = agentNavigationRefusal(url, policy.allowLocalhost);
+          const refusal = agentNavigationRefusal(url, policy.allowsLocalhost() === true);
           if (refusal) return refusedNavigation(refusal);
           const tab = await agentTab(sessionId, policy, { navigating: true });
           const verdict = await tab.watch.verdictFor(url);

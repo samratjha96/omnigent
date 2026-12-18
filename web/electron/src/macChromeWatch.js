@@ -255,8 +255,9 @@ class MacChromeWatch {
     this.resolveProxy = resolveProxy;
     this.now = now;
     this.log = log;
-    // Whether the session's host may open localhost, as the in-app browser decides; set per action.
-    this.allowLocalhost = false;
+    // Whether the session's host may open localhost now, as the in-app browser decides it:
+    // asked for every request and response, so a host no longer allowed is refused at once.
+    this.allowsLocalhost = () => false;
     this.verdicts = new Map();
     this.documents = new Map();
     this.mainFrameId = null;
@@ -340,18 +341,25 @@ class MacChromeWatch {
     return false;
   }
 
-  /** Follow the session's current localhost rule; verdicts made under another are dropped. */
-  setAllowLocalhost(allowLocalhost) {
-    if (this.allowLocalhost === allowLocalhost) return;
-    this.allowLocalhost = allowLocalhost;
-    this.verdicts.clear();
+  /** Follow the session's localhost rule: a function asked live, or a fixed answer. */
+  setAllowLocalhost(allowsLocalhost) {
+    this.allowsLocalhost =
+      typeof allowsLocalhost === "function" ? allowsLocalhost : () => allowsLocalhost === true;
+  }
+
+  localhostAllowed() {
+    try {
+      return this.allowsLocalhost() === true;
+    } catch {
+      return false;
+    }
   }
 
   policy() {
     return {
       resolveHost: this.resolveHost,
       resolveProxy: this.resolveProxy,
-      allowLocalhost: this.allowLocalhost,
+      allowLocalhost: this.localhostAllowed(),
     };
   }
 
@@ -361,12 +369,14 @@ class MacChromeWatch {
     if (!["http:", "https:", "ws:", "wss:"].includes(protocol)) {
       return requestVerdict(url, this.policy());
     }
-    const { origin } = new URL(url.replace(/^ws/i, "http"));
-    const cached = this.verdicts.get(origin);
+    const policy = this.policy();
+    // Kept per answer too: a host that may no longer open localhost gets no old verdict.
+    const key = `${policy.allowLocalhost ? "localhost" : "public"}|${new URL(url.replace(/^ws/i, "http")).origin}`;
+    const cached = this.verdicts.get(key);
     if (cached && this.now() - cached.at < VERDICT_TTL_MS) return cached.verdict;
-    const verdict = await requestVerdict(url, this.policy());
-    this.verdicts.delete(origin);
-    this.verdicts.set(origin, { at: this.now(), verdict });
+    const verdict = await requestVerdict(url, policy);
+    this.verdicts.delete(key);
+    this.verdicts.set(key, { at: this.now(), verdict });
     if (this.verdicts.size > MAX_VERDICTS) this.verdicts.delete(this.verdicts.keys().next().value);
     return verdict;
   }

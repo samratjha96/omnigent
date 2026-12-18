@@ -33,7 +33,9 @@ class FakeCdpBrowser {
     // Browser-level commands that fail once each, as a Chrome busy starting up might.
     this.failOnce = new Set();
     // Service worker versions Chrome's ServiceWorker domain reports; `stuck` ones never stop.
+    // As Chrome does, it lists them after ServiceWorker.enable's reply (null: never).
     this.serviceWorkers = [];
+    this.serviceWorkerSnapshotDelayMs = 5;
     this.closed = false;
     // Browser-level auto-attach: new pages start paused, attached on a session of their own.
     this.autoAttach = null;
@@ -338,6 +340,14 @@ class FakeCdpBrowser {
           sessionId,
         );
       case "Page.navigate":
+        // A navigation Chrome refuses, as it reports an aborted one.
+        if (this.failNavigationTo === params.url) {
+          return this.reply(
+            id,
+            { frameId: page.frameId, errorText: "net::ERR_ABORTED" },
+            sessionId,
+          );
+        }
         this.reply(id, { frameId: page.frameId, loaderId: `L${this.nextLoader}` }, sessionId);
         // A Chrome that dies mid-load never sends the new document's events.
         if (this.hangNavigation) return undefined;
@@ -386,11 +396,20 @@ class FakeCdpBrowser {
         return this.decide(id, method, params, sessionId);
       case "ServiceWorker.enable":
         this.reply(id, {}, sessionId);
-        return this.emit({
-          method: "ServiceWorker.workerVersionUpdated",
-          params: { versions: this.serviceWorkers.map(({ stuck: _stuck, ...v }) => v) },
-          sessionId,
-        });
+        if (this.serviceWorkerSnapshotDelayMs === null) return undefined;
+        setTimeout(
+          () =>
+            this.emit({
+              method: "ServiceWorker.workerVersionUpdated",
+              params: { versions: this.serviceWorkers.map(({ stuck: _stuck, ...v }) => v) },
+              sessionId,
+            }),
+          this.serviceWorkerSnapshotDelayMs,
+        );
+        return undefined;
+      case "ServiceWorker.stopAllWorkers":
+        for (const version of this.serviceWorkers) version.runningStatus = "stopped";
+        return this.reply(id, {}, sessionId);
       case "ServiceWorker.stopWorker": {
         this.reply(id, {}, sessionId);
         const version = this.serviceWorkers.find((v) => v.versionId === params.versionId);

@@ -401,7 +401,7 @@ describe(
 );
 
 describe(
-  "macChrome agent — real Google Chrome, a service worker running before the agent started",
+  "macChrome agent — real Google Chrome, a service worker the user's tab started before the agent's first action",
   { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
   () => {
     const rc = realChrome({ chromeArgs: [LNA_OFF] });
@@ -464,9 +464,14 @@ describe(
       await agent("perform", { action: "reload" });
       await sleep(500);
       assert.equal((await agent("perform", { action: "snapshot" })).ok, true, "after a reload");
+      assert.match(
+        (await inAgentTab("document.body.innerText")).result.value,
+        /fresh headlines/,
+        "its data loads after the reload too",
+      );
     });
 
-    it("keeps the app's worker from the Mac's localhost after it was stopped and restarted", async () => {
+    it("keeps the app's worker from the Mac's localhost: held since the connection opened", async () => {
       await inAgentTab(`ask("http://127.0.0.1:${rc.port}/sw-running-fetch"); true`);
       await sleep(2500);
       assert.deepEqual(hits, []);
