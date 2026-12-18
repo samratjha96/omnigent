@@ -171,12 +171,13 @@ function agentNavigationRefusal(url) {
 }
 
 /** One agent tab: its page contents, watch and the registry methods agentBrowserActions.js calls. */
-async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log }) {
+async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log, paused = false }) {
   const targetId = page.targetId;
   const contents = new MacChromePageContents(page);
   const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
   try {
-    await watch.start();
+    // A paused pop-up runs once its requests are held; the rest waits for it to run.
+    await watch.start({ paused });
     await contents.init();
   } catch (error) {
     await page.detach().catch(() => {});
@@ -238,10 +239,11 @@ function createMacChromeAgent(
   // Every new page starts paused (browser-level auto-attach): a pop-up an agent tab opened is
   // guarded before its first request, so a click can't send it to the Mac's localhost.
   async function onPageAttached({ sessionId, targetInfo, waitingForDebugger }) {
-    // Only a new page is held paused. Chrome also announces every session attachToTarget makes
-    // (the agent's, the viewer's) here, and those must be left alone.
-    if (targetInfo?.type !== "page" || !waitingForDebugger) return;
-    if (!(await isAgentOpener(targetInfo.openerId))) {
+    // Only a new target is held paused. Chrome also announces every session attachToTarget
+    // makes (the agent's, the viewer's) here, and those must be left alone.
+    if (!waitingForDebugger) return;
+    // Anything else Chrome held for us (an extension's service worker) is no tab of the agent's.
+    if (targetInfo?.type !== "page" || !(await isAgentOpener(targetInfo.openerId))) {
       await connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId }).catch(() => {});
       await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
       return;
@@ -249,8 +251,7 @@ function createMacChromeAgent(
     let page;
     try {
       page = connection.adoptSession(sessionId, targetInfo.targetId);
-      await remember(targetInfo.targetId, guardAgentPage(page, guardOptions));
-      if (waitingForDebugger) await page.sendCommand("Runtime.runIfWaitingForDebugger");
+      await remember(targetInfo.targetId, guardAgentPage(page, { ...guardOptions, paused: true }));
     } catch (error) {
       // Fail closed: a pop-up that couldn't be held never runs.
       log(`Mac Chrome closed an agent pop-up it couldn't guard: ${error.message}`);
@@ -286,6 +287,8 @@ function createMacChromeAgent(
     const targetId = await tabs.agentTab(sessionId);
     const tab = await tabFor(targetId);
     tabs.markUsed(sessionId, targetId);
+    // Headless Chrome throttles a background tab: a click there takes seconds, not a fraction of one.
+    await connection.send("Target.activateTarget", { targetId }).catch(() => {});
     return tab;
   }
 

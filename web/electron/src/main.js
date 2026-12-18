@@ -6682,7 +6682,8 @@ function registerIpc() {
     registerMacChromeAgentIpc(macChromeHost, {
       ipcMain,
       BrowserWindow,
-      // Chromium's own resolver and proxy settings, as the Mac's Chrome sees the network.
+      // Electron's own Chromium resolver and proxy settings: the same Mac network and system
+      // proxy as Mac Chrome uses, though not Chrome's own resolver or its cache.
       resolveHost: async (hostname) => {
         const { endpoints } = await session.defaultSession.resolveHost(hostname);
         return endpoints.map((endpoint) => endpoint.address);

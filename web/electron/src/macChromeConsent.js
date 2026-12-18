@@ -12,12 +12,20 @@ function sessionKey(server, sessionId) {
   return `${server}|${sessionId}`;
 }
 
-// Answers kept, newest first; an old session's is dropped once it's this stale.
+// Answers kept, last used first; a session's is dropped once unused this long.
 const MAX_SESSIONS = 1000;
 const MAX_AGE_MS = 90 * 24 * 60 * 60 * 1000;
+// Use is saved at most this often per session, so actions don't each write the file.
+const USE_WRITE_INTERVAL_MS = 24 * 60 * 60 * 1000;
+// After a "Don't Allow", the page may ask again only this often: no dialog storms.
+const ASK_AGAIN_INTERVAL_MS = 30 * 1000;
+
+const lastUse = (entry) => Date.parse(entry?.usedAt ?? entry?.at ?? "");
 
 function createMacChromeConsent({ file, showDialog, now = Date.now }) {
   const asking = new Map();
+  // One dialog at a time per server, so a page can't stack them up.
+  const dialogs = new Map();
   // Bumped by every answer written, so a revoke while a dialog is open wins over its Allow.
   const generations = new Map();
   let state = null;
@@ -44,8 +52,8 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
   function write() {
     const cutoff = now() - MAX_AGE_MS;
     const kept = Object.entries(state.sessions)
-      .filter(([, entry]) => Date.parse(entry?.at ?? "") >= cutoff)
-      .sort(([, a], [, b]) => Date.parse(b.at) - Date.parse(a.at))
+      .filter(([, entry]) => lastUse(entry) >= cutoff)
+      .sort(([, a], [, b]) => lastUse(b) - lastUse(a))
       .slice(0, MAX_SESSIONS);
     state = { version: CONSENT_FILE_VERSION, sessions: Object.fromEntries(kept) };
     const temporary = `${file}.${process.pid}.tmp`;
@@ -57,6 +65,17 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
   function get(server, sessionId) {
     const entry = read().sessions[sessionKey(server, sessionId)];
     return typeof entry?.allowed === "boolean" ? entry.allowed : undefined;
+  }
+
+  /** The session's agent used it now: a session in use isn't pruned, however old its answer. */
+  function use(server, sessionId) {
+    const entry = read().sessions[sessionKey(server, sessionId)];
+    if (entry?.allowed !== true) return false;
+    if (!(now() - lastUse(entry) < USE_WRITE_INTERVAL_MS)) {
+      entry.usedAt = new Date(now()).toISOString();
+      write();
+    }
+    return true;
   }
 
   function record(server, sessionId, allowed) {
@@ -76,18 +95,27 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
     const saved = get(server, sessionId);
     if (saved === true || (saved === false && !again)) return Promise.resolve(saved);
     const key = sessionKey(server, sessionId);
+    if (saved === false && now() - lastUse(read().sessions[key]) < ASK_AGAIN_INTERVAL_MS) {
+      return Promise.resolve(false);
+    }
     let pending = asking.get(key);
     if (!pending) {
       const generation = generations.get(key) ?? 0;
+      const before = dialogs.get(server) ?? Promise.resolve();
       pending = (async () => {
-        const allowed = await showDialog({ window, server, sessionTitle });
+        await before.catch(() => {});
+        const allowed = await showDialog({ window, server, sessionId, sessionTitle });
         // A revoke while the dialog was open is the newer answer.
         if ((generations.get(key) ?? 0) !== generation) return get(server, sessionId) === true;
         // Only a real answer is remembered: a dialog that failed to show asks again next time.
         if (allowed === true || allowed === false) record(server, sessionId, allowed);
         return allowed === true;
-      })().finally(() => asking.delete(key));
+      })().finally(() => {
+        asking.delete(key);
+        if (dialogs.get(server) === pending) dialogs.delete(server);
+      });
       asking.set(key, pending);
+      dialogs.set(server, pending);
     }
     return pending;
   }
@@ -107,12 +135,12 @@ function createMacChromeConsent({ file, showDialog, now = Date.now }) {
     return false;
   }
 
-  return { ask, get, revoke };
+  return { ask, get, revoke, use };
 }
 
 /** The consent dialog, as Electron's `dialog.showMessageBox` shows it. */
 function macChromeConsentDialog(dialog) {
-  return async ({ window, server, sessionTitle }) => {
+  return async ({ window, server, sessionId, sessionTitle }) => {
     const options = {
       type: "question",
       buttons: ["Allow", "Don't Allow"],
@@ -120,7 +148,8 @@ function macChromeConsentDialog(dialog) {
       cancelId: 1,
       message: "Let this session's agent use your Mac's Chrome?",
       detail:
-        `${sessionTitle ? `"${sessionTitle}" ` : "This session "}on ${server} wants its agent to browse in ` +
+        // The page names its title, so the session's id is shown too: that is what's allowed.
+        `${sessionTitle ? `"${sessionTitle}" (session ${sessionId})` : `Session ${sessionId}`} on ${server} wants its agent to browse in ` +
         "Omnigent's Chrome on this Mac, signed in as you on the sites you signed in to there. " +
         "It can't reach this Mac's own or private network addresses. You can change this from the session's Chrome browser tab menu.",
     };

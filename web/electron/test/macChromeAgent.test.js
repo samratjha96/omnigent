@@ -146,6 +146,16 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     assert.equal(navigations(), 1);
   });
 
+  it("brings the session's tab to the front before it acts, as a background tab is throttled", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const sent = browsers[0].sent;
+    const activate = sent.findIndex((m) => m.method === "Target.activateTarget");
+    assert.ok(activate >= 0);
+    assert.ok(activate < sent.findIndex((m) => m.method === "Page.navigate"));
+  });
+
   it("keeps each session in its own tab", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
@@ -311,6 +321,44 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     assert.equal(popup.url, "https://second.example/");
     const listed = await agent("s1", "tabs", { params: { action: "list" } });
     assert.ok(listed.data.tabs.some((tab) => tab.tab_id === popup.targetId));
+    const sent = browser.sent.filter((m) => m.sessionId && browser.sessions.get(m.sessionId)?.auto);
+    const methods = sent.map((m) => m.method);
+    assert.ok(
+      methods.indexOf("Fetch.enable") < methods.indexOf("Runtime.runIfWaitingForDebugger"),
+      "held before it runs",
+    );
+    await agent("s1", "tabs", { params: { action: "select", tab_id: popup.targetId } });
+    const snapshot = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(snapshot.ok, true, JSON.stringify(snapshot));
+  });
+
+  it("lets go of anything else Chrome held for it, such as an extension's service worker", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    browser.sessions.set("EXT1", {
+      targetId: "EXT-T",
+      child: true,
+      type: "service_worker",
+      waiting: [],
+    });
+    browser.emit({
+      method: "Target.attachedToTarget",
+      params: {
+        sessionId: "EXT1",
+        targetInfo: { targetId: "EXT-T", type: "service_worker" },
+        waitingForDebugger: true,
+      },
+    });
+    await tick();
+    await tick();
+    assert.ok(browser.commands("EXT1").some((m) => m.method === "Runtime.runIfWaitingForDebugger"));
+    assert.ok(
+      browser.sent.some(
+        (m) => m.method === "Target.detachFromTarget" && m.params.sessionId === "EXT1",
+      ),
+    );
   });
 
   it("resumes at once a page no agent tab opened", async () => {
@@ -443,6 +491,17 @@ describe("macChrome agent IPC — leases, users and availability", () => {
     await agent("s1", "navigate", { url: "https://public.example/", userId: "ada@example.com" });
     await agent("s2", "navigate", { url: "https://public.example/", userId: "bob@example.com" });
     assert.equal(browsers.length, 2);
+  });
+
+  it("caps the users a server's page can name, each a Chrome profile of its own", async () => {
+    const { host } = setup();
+    for (let index = 0; index < 8; index += 1)
+      host.ownerForServer(SERVER, `user${index}@example.com`);
+    assert.ok(host.ownerForServer(SERVER, "user0@example.com"), "a known user still gets theirs");
+    assert.throws(() => host.ownerForServer(SERVER, "ninth@example.com"), {
+      reason: "too_many_users",
+    });
+    assert.ok(host.ownerForServer("https://other.example.com", "ninth@example.com"), "per server");
   });
 
   it("tells the viewer when it blocked a request in an agent's tab", async () => {

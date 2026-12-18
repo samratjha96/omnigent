@@ -15,6 +15,8 @@ const { MacChromeTabs } = require("./macChromeTabs");
 const { createMacChromeConsent } = require("./macChromeConsent");
 
 const DEVICE_ID_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+// The renderer names the user, and each one is a Chrome profile and process of its own.
+const MAX_USERS_PER_SERVER = 8;
 
 /**
  * @param {{ userDataPath: string, showConsentDialog: Function, isServerSender: (event) => boolean,
@@ -66,8 +68,27 @@ function createMacChromeHost({
     return origin;
   }
 
+  const usersByServer = new Map();
+
   /** The Mac Chrome for one user of a server: each signed-in account has its own profile. */
-  const ownerForServer = (server, user = "local") => owners.get({ server, user });
+  function ownerForServer(server, user = "local") {
+    let users = usersByServer.get(server);
+    if (!users) {
+      users = new Set();
+      usersByServer.set(server, users);
+    }
+    if (!users.has(user)) {
+      if (users.size >= MAX_USERS_PER_SERVER) {
+        const error = new Error(
+          "Too many accounts on this server have used the Mac's Chrome; restart the desktop app",
+        );
+        error.reason = "too_many_users";
+        throw error;
+      }
+      users.add(user);
+    }
+    return owners.get({ server, user });
+  }
 
   /** The Mac Chrome of the sender's server, for the user its page is signed in as. */
   function ownerFor(event, user) {

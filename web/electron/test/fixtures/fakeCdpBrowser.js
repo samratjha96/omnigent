@@ -6,6 +6,12 @@
 // CDP JSON through a transport (`{ send, close, onMessage, onClose }`) that
 // macChromeCdp.js's CdpConnection drives as it would a real pipe.
 
+// What a paused target still answers: Chrome handles these in the browser, not the renderer.
+const answeredWhilePaused = (method) => method.startsWith("Fetch.") || method.startsWith("Target.");
+const RUN = "Runtime.runIfWaitingForDebugger";
+// A paused worker of these kinds answers nothing after the first command it can't, its run included.
+const STALLING_TYPES = new Set(["service_worker", "shared_worker"]);
+
 class FakeCdpBrowser {
   constructor({ ipFor = () => "93.184.215.14", titleFor = (url) => `Title of ${url}` } = {}) {
     this.ipFor = ipFor;
@@ -90,7 +96,8 @@ class FakeCdpBrowser {
       openerId,
       pendingUrl,
       paused: false,
-      frameId: `F${targetId}`,
+      queued: [],
+      frameId: targetId,
       loaderId: `L${this.nextLoader++}`,
       history: [{ id: 1, url, title: "" }],
       historyIndex: 0,
@@ -184,7 +191,14 @@ class FakeCdpBrowser {
 
   /** A child frame or worker auto-attached to the page, paused until resumed. */
   attachChild(targetId, childSessionId, type = "iframe") {
-    this.sessions.set(childSessionId, { targetId, child: true, type, resumed: false, waiting: [] });
+    this.sessions.set(childSessionId, {
+      targetId,
+      child: true,
+      type,
+      resumed: false,
+      stalled: false,
+      waiting: [],
+    });
     this.emitToPage(targetId, "Target.attachedToTarget", {
       sessionId: childSessionId,
       targetInfo: { targetId: `${childSessionId}-target`, type },
@@ -276,17 +290,20 @@ class FakeCdpBrowser {
       if (method === "Fetch.enable" && session.type === "worker") {
         return this.error(id, "'Fetch.enable' wasn't found", sessionId);
       }
-      // A new service worker answers nothing until it is resumed.
-      if (session.type === "service_worker" && !session.resumed) {
-        if (method !== "Runtime.runIfWaitingForDebugger") {
-          session.waiting.push([id, sessionId]);
+      if (!session.resumed) {
+        if (method === RUN && !session.stalled) {
+          session.resumed = true;
+          this.reply(id, {}, sessionId);
+          for (const queued of session.waiting.splice(0)) {
+            this.handleSession(queued.id, queued.method, queued.params ?? {}, queued.sessionId);
+          }
           return undefined;
         }
-        session.resumed = true;
-        for (const [waitingId, waitingSession] of session.waiting.splice(0)) {
-          this.reply(waitingId, {}, waitingSession);
+        if (session.stalled || !answeredWhilePaused(method)) {
+          if (STALLING_TYPES.has(session.type)) session.stalled = true;
+          session.waiting.push({ id, method, params, sessionId });
+          return undefined;
         }
-        return this.reply(id, {}, sessionId);
       }
       if (method === "Fetch.continueRequest" || method === "Fetch.failRequest") {
         return this.decide(id, method, params, sessionId);
@@ -294,10 +311,18 @@ class FakeCdpBrowser {
       return this.reply(id, {}, sessionId);
     }
     if (method === "Fetch.enable") this.fetchSessions.add(sessionId);
-    if (method === "Runtime.runIfWaitingForDebugger" && page.paused) {
+    if (method === RUN && page.paused) {
       page.paused = false;
       this.reply(id, {}, sessionId);
+      for (const queued of page.queued.splice(0)) {
+        this.handleSession(queued.id, queued.method, queued.params ?? {}, queued.sessionId);
+      }
       return this.startPending(page);
+    }
+    // A paused page's renderer runs nothing, so it answers its commands once it runs.
+    if (page.paused && !answeredWhilePaused(method) && method !== RUN) {
+      page.queued.push({ id, method, params, sessionId });
+      return undefined;
     }
     switch (method) {
       case "Page.getFrameTree":

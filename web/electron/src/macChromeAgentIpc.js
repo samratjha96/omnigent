@@ -4,6 +4,18 @@
 // device's id, whether Chrome can run here, the session's consent, and the
 // actions themselves. Only main's native dialog can allow a session; each
 // action must carry the server's claim for it and still have time left.
+//
+// Trust model. Main never calls the server (the renderer holds the sign-in and
+// knows which replica has the session), so what an action carries is the
+// renderer's word: its claim token, user, step, deadline, and whether the
+// server picked this device or the session is eligible at all. Main checks
+// their shape, never their truth. So none of them is a security boundary: any
+// script running in the server's web app can make up actions for any session
+// the user allowed (and used in the last 90 days). The single-use key stops an
+// action running twice; it doesn't authorize one. What holds is: the sender
+// must be a server window's own top frame, only main's dialog can allow a
+// session, and every page the agent sees is held to the navigation policy
+// (macChromeWatch.js).
 
 const { createMacChromeAgent, EXPIRED_ERROR } = require("./macChromeAgent");
 
@@ -104,7 +116,7 @@ function registerMacChromeAgentIpc(
       const server = host.serverOf(event);
       const sessionId = sessionIdOf(args);
       // Main re-checks what the renderer did: no consent, no Chrome.
-      if (host.consent.get(server, sessionId) !== true) {
+      if (!host.consent.use(server, sessionId)) {
         return { ok: false, error: "this session's agent may not use your Mac's Chrome" };
       }
       // Only an action the server leased to this device for the session runs, and only once.

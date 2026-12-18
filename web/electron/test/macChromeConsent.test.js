@@ -11,7 +11,7 @@ const { createMacChromeConsent, macChromeConsentDialog } = require("../src/macCh
 
 const SERVER = "https://omnigent.example.com";
 
-function setup(answers = []) {
+function setup(answers = [], { now } = {}) {
   const file = path.join(
     fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-consent-")),
     "consent.json",
@@ -23,6 +23,7 @@ function setup(answers = []) {
       shown.push(options);
       return answers.shift();
     },
+    now,
   });
   return { consent, file, shown };
 }
@@ -93,14 +94,14 @@ describe("macChromeConsent", () => {
       },
     };
     assert.equal(
-      await macChromeConsentDialog(dialog)({ server: SERVER, sessionTitle: "T" }),
+      await macChromeConsentDialog(dialog)({ server: SERVER, sessionId: "s1", sessionTitle: "T" }),
       false,
     );
     const options = calls[0].at(-1);
     assert.deepEqual(options.buttons, ["Allow", "Don't Allow"]);
     assert.equal(options.defaultId, 1);
     assert.equal(options.cancelId, 1);
-    assert.match(options.detail, /"T" on https:\/\/omnigent\.example\.com/);
+    assert.match(options.detail, /"T" \(session s1\) on https:\/\/omnigent\.example\.com/);
   });
 
   it("lets a revoke made while the dialog is open win over its Allow", async () => {
@@ -123,13 +124,69 @@ describe("macChromeConsent", () => {
     assert.equal(consent.get(SERVER, "s1"), undefined);
   });
 
-  it("asks again after a no when the user wants to change it", async () => {
-    const { consent, shown } = setup([false, true]);
+  it("asks again after a no when the user wants to change it, but not in a storm", async () => {
+    let clock = Date.parse("2026-01-01T00:00:00Z");
+    const { consent, shown } = setup([false, true], { now: () => clock });
     assert.equal(await consent.ask(SERVER, "s1"), false);
     assert.equal(await consent.ask(SERVER, "s1"), false, "not re-asked on its own");
+    assert.equal(await consent.ask(SERVER, "s1", { again: true }), false, "too soon");
+    assert.equal(shown.length, 1);
+    clock += 31 * 1000;
     assert.equal(await consent.ask(SERVER, "s1", { again: true }), true);
     assert.equal(shown.length, 2);
     assert.equal(consent.get(SERVER, "s1"), true);
+  });
+
+  it("shows a server's dialogs one at a time, each naming its session", async () => {
+    const file = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "mac-chrome-consent-")), "c.json");
+    const open = [];
+    const consent = createMacChromeConsent({
+      file,
+      showDialog: (options) =>
+        new Promise((resolve) => {
+          open.push({ ...options, resolve });
+        }),
+    });
+    const first = consent.ask(SERVER, "s1");
+    const second = consent.ask(SERVER, "s2");
+    const tick = () =>
+      new Promise((resolve) => {
+        setImmediate(resolve);
+      });
+    await tick();
+    assert.deepEqual(
+      open.map((dialog) => dialog.sessionId),
+      ["s1"],
+    );
+    open[0].resolve(false);
+    await first;
+    await tick();
+    assert.deepEqual(
+      open.map((dialog) => dialog.sessionId),
+      ["s1", "s2"],
+    );
+    open[1].resolve(true);
+    assert.equal(await second, true);
+  });
+
+  it("keeps a session in use however old its answer, saving its use at most daily", async () => {
+    let clock = Date.parse("2026-01-01T00:00:00Z");
+    const { consent, file } = setup([true, true], { now: () => clock });
+    await consent.ask(SERVER, "kept");
+    await consent.ask(SERVER, "idle");
+    const writes = () => fs.statSync(file).mtimeMs;
+    for (let day = 0; day < 100; day += 1) {
+      clock += 24 * 60 * 60 * 1000;
+      assert.equal(consent.use(SERVER, "kept"), true);
+    }
+    const before = writes();
+    clock += 60 * 1000;
+    assert.equal(consent.use(SERVER, "kept"), true);
+    assert.equal(writes(), before, "a use within the day isn't written");
+    const saved = JSON.parse(fs.readFileSync(file, "utf8")).sessions;
+    assert.ok(saved[`${SERVER}|kept`]);
+    assert.equal(saved[`${SERVER}|idle`], undefined, "unused for 90 days");
+    assert.equal(consent.use(SERVER, "never-asked"), false);
   });
 
   it("drops answers older than 90 days, and keeps at most the newest 1000", async () => {

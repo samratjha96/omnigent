@@ -9,6 +9,7 @@ const { CdpConnection } = require("../src/macChromeCdp");
 const {
   CHECKING_ERROR,
   MacChromeWatch,
+  UNCONNECTED_ERROR,
   UNGUARDED_ERROR,
   UNSEEN_ERROR,
 } = require("../src/macChromeWatch");
@@ -18,6 +19,8 @@ const tick = () =>
   new Promise((resolve) => {
     setImmediate(resolve);
   });
+const ticks = (count) =>
+  Array.from({ length: count }).reduce((before) => before.then(tick), Promise.resolve());
 
 const ADDRESSES = {
   "public.example": ["93.184.215.14"],
@@ -146,8 +149,12 @@ describe("macChromeWatch — child frames and workers", () => {
     await tick();
     await tick();
     const methods = browser.commands("CHILD1").map((m) => m.method);
-    assert.deepEqual(methods.slice(0, 2), ["Network.enable", "Fetch.enable"]);
-    assert.equal(methods.at(-1), "Runtime.runIfWaitingForDebugger");
+    assert.deepEqual(methods, [
+      "Fetch.enable",
+      "Target.setAutoAttach",
+      "Runtime.runIfWaitingForDebugger",
+      "Network.enable",
+    ]);
     assert.equal(watch.documentError(), null);
     const decision = await browser.request(targetId, "http://10.0.0.1/", { sessionId: "CHILD1" });
     assert.equal(decision.method, "Fetch.failRequest");
@@ -170,24 +177,61 @@ describe("macChromeWatch — child frames and workers", () => {
     await tick();
     await tick();
     const methods = browser.commands("WORKER1").map((m) => m.method);
-    assert.ok(!methods.includes("Fetch.enable"));
-    assert.equal(methods.at(-1), "Runtime.runIfWaitingForDebugger");
+    assert.deepEqual(methods, [
+      "Target.setAutoAttach",
+      "Runtime.runIfWaitingForDebugger",
+      "Network.enable",
+    ]);
     assert.equal(watch.documentError(), null);
   });
 
-  it("guards a new service worker without waiting on replies it gives only once running", async () => {
-    const { browser, targetId, watch } = await setup();
-    browser.attachChild(targetId, "SW1", "service_worker");
-    await tick();
-    await tick();
-    const methods = browser.commands("SW1").map((m) => m.method);
-    assert.deepEqual(methods, [
-      "Network.enable",
-      "Fetch.enable",
-      "Target.setAutoAttach",
-      "Runtime.runIfWaitingForDebugger",
-    ]);
-    assert.equal(watch.documentError(), null);
+  for (const type of ["service_worker", "shared_worker"]) {
+    it(`holds a new ${type}'s requests before it runs, and watches it once running`, async () => {
+      const { browser, targetId, watch } = await setup();
+      browser.attachChild(targetId, "SW1", type);
+      await ticks(6);
+      const methods = browser.commands("SW1").map((m) => m.method);
+      assert.deepEqual(methods, [
+        "Fetch.enable",
+        "Target.setAutoAttach",
+        "Runtime.runIfWaitingForDebugger",
+        "Network.enable",
+      ]);
+      assert.equal(watch.documentError(), null);
+      const decision = await browser.request(targetId, "http://127.0.0.1:9/", { sessionId: "SW1" });
+      assert.equal(decision.method, "Fetch.failRequest");
+    });
+
+    for (const refused of ["Fetch.enable", "Target.setAutoAttach"]) {
+      it(`never runs a ${type} whose ${refused} fails, and withholds the page`, async () => {
+        const { browser, targetId, watch } = await setup();
+        browser.failChildCommand = refused;
+        browser.attachChild(targetId, "SW2", type);
+        await ticks(6);
+        const methods = browser.commands("SW2").map((m) => m.method);
+        assert.ok(!methods.includes("Runtime.runIfWaitingForDebugger"), methods.join());
+        assert.equal(watch.documentError(), UNGUARDED_ERROR);
+      });
+    }
+
+    it(`withholds the page when a running ${type}'s responses can't be watched`, async () => {
+      const { browser, targetId, watch } = await setup();
+      browser.failChildCommand = "Network.enable";
+      browser.attachChild(targetId, "SW3", type);
+      await ticks(6);
+      assert.equal(watch.documentError(), UNGUARDED_ERROR);
+    });
+  }
+
+  it("stalls a worker sent Network.enable before it runs, as Chrome does", async () => {
+    const browser = new FakeCdpBrowser();
+    const connection = new CdpConnection(browser.transport(), { commandTimeoutMs: 200 });
+    const [targetId] = browser.targets.keys();
+    await connection.attachToTarget(targetId);
+    browser.attachChild(targetId, "SW4", "service_worker");
+    const enable = connection.send("Network.enable", {}, { sessionId: "SW4" });
+    const run = connection.send("Runtime.runIfWaitingForDebugger", {}, { sessionId: "SW4" });
+    await Promise.all([assert.rejects(enable, /timed out/i), assert.rejects(run, /timed out/i)]);
   });
 
   it("fails closed when a child's own auto-attach can't be set, until that child goes", async () => {
@@ -207,6 +251,71 @@ describe("macChromeWatch — child frames and workers", () => {
 });
 
 describe("macChromeWatch — every response, by where Chrome connected", () => {
+  it("fetches afresh, so every response says where Chrome connected for it", async () => {
+    const { browser, page } = await setup();
+    const sent = browser.commands(page.sessionId);
+    assert.deepEqual(sent.find((m) => m.method === "Network.setCacheDisabled").params, {
+      cacheDisabled: true,
+    });
+    assert.deepEqual(sent.find((m) => m.method === "Network.setBypassServiceWorker").params, {
+      bypass: true,
+    });
+    const methods = sent.map((m) => m.method);
+    assert.ok(methods.indexOf("Network.setBypassServiceWorker") < methods.indexOf("Fetch.enable"));
+  });
+
+  it("withholds what came in without an address it could check", async () => {
+    const { browser, targetId, page, watch } = await setup();
+    await page.sendCommand("Page.navigate", { url: "https://public.example/" });
+    await tick();
+    browser.emitToPage(targetId, "Network.responseReceived", {
+      type: "Script",
+      frameId: targetId,
+      response: { url: "https://public.example/app.js" },
+    });
+    await tick();
+    assert.equal(watch.documentError(), UNCONNECTED_ERROR);
+
+    const unconnected = new FakeCdpBrowser({ ipFor: () => "" });
+    const connection = new CdpConnection(unconnected.transport());
+    const [blankId] = unconnected.targets.keys();
+    const blankPage = await connection.attachToTarget(blankId);
+    const blankWatch = new MacChromeWatch(blankPage, {
+      resolveHost: async () => ["93.184.215.14"],
+    });
+    await blankWatch.start();
+    await blankPage.sendCommand("Page.navigate", { url: "https://public.example/" });
+    await tick();
+    await tick();
+    assert.equal(blankWatch.documentError(), UNCONNECTED_ERROR);
+  });
+
+  it("follows Chrome's own HSTS upgrade, which has no connection of its own", async () => {
+    const { browser, targetId, watch } = await setup();
+    browser.emitToPage(targetId, "Network.requestWillBeSent", {
+      type: "Document",
+      frameId: targetId,
+      loaderId: "LHSTS",
+      request: { url: "https://public.example/" },
+      redirectResponse: {
+        url: "http://public.example/",
+        status: 307,
+        headers: { "Non-Authoritative-Reason": "HSTS" },
+      },
+    });
+    browser.emitToPage(targetId, "Network.responseReceived", {
+      type: "Document",
+      frameId: targetId,
+      loaderId: "LHSTS",
+      response: { url: "https://public.example/", remoteIPAddress: "93.184.215.14" },
+    });
+    browser.emitToPage(targetId, "Page.frameNavigated", {
+      frame: { id: targetId, loaderId: "LHSTS", url: "https://public.example/" },
+    });
+    await tick();
+    assert.equal(watch.documentError(), null);
+  });
+
   const response = (url, remoteIPAddress, extra = {}) => ({
     type: "XHR",
     frameId: "Fother",
