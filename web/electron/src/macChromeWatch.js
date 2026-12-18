@@ -134,7 +134,7 @@ class MacChromeWatch {
     return this.page.sendCommand(
       method,
       params,
-      sessionId === this.page.sessionId ? undefined : sessionId,
+      !sessionId || sessionId === this.page.sessionId ? undefined : sessionId,
     );
   }
 
@@ -148,7 +148,8 @@ class MacChromeWatch {
         void this.guardChild(params);
         return;
       case "Page.frameNavigated":
-        if (!params.frame?.parentId && sessionId === this.page.sessionId) {
+        // The page's own events carry "" for their session, as Electron's debugger does.
+        if (!params.frame?.parentId && (!sessionId || sessionId === this.page.sessionId)) {
           this.mainFrameId = params.frame.id;
           this.currentLoaderId = params.frame.loaderId;
           // A document that needed no network (about:blank) has no response to judge.

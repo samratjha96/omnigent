@@ -211,6 +211,22 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     assert.equal(shot.ok, false);
   });
 
+  it("never acts in the user's sign-in window", async () => {
+    const { agent, allow, host, browsers } = setup();
+    await allow("s1");
+    const owner = host.ownerForServer(SERVER);
+    await owner.signInHeaded("https://accounts.google.com/");
+    const result = await agent("s1", "navigate", { url: "https://public.example/" });
+    assert.deepEqual(result, {
+      ok: false,
+      error: "the user is signing in to their Mac's Chrome; try again once they close its window",
+    });
+    assert.equal(
+      browsers.at(-1).sent.some((m) => m.method === "Page.navigate"),
+      false,
+    );
+  });
+
   it("starts fresh tabs after Chrome restarts", async () => {
     const { agent, allow, browsers, host } = setup();
     await allow("s1");

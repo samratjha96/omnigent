@@ -85,6 +85,14 @@ function registerMacChromeAgentIpc(host, { ipcMain, BrowserWindow, resolveHost, 
           return { ok: false, error: `Unknown Mac Chrome operation ${String(args?.op)}` };
       }
     } catch (error) {
+      // The user's sign-in window is never the agent's: it waits until the window closes.
+      if (error?.reason === "signing_in") {
+        return {
+          ok: false,
+          error:
+            "the user is signing in to their Mac's Chrome; try again once they close its window",
+        };
+      }
       return { ok: false, error: error?.message ?? String(error) };
     }
   });

@@ -105,6 +105,9 @@ export async function bindSession(sessionId: string, deviceId: string | null): P
   try {
     const response = await authenticatedFetch(bindingPath(sessionId), {
       method: "PUT",
+      retryRateLimited: true,
+      // A newer binding supersedes a refused one still retrying, which would undo it.
+      replaces: `session:${sessionId}:chrome_browser_desktop`,
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ device_id: deviceId }),
     });
