@@ -161,4 +161,4 @@ function registerMacChromeAgentIpc(
   });
 }
 
-module.exports = { registerMacChromeAgentIpc };
+module.exports = { registerMacChromeAgentIpc, userIdOf };

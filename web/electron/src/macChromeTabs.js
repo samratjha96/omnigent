@@ -159,7 +159,11 @@ class MacChromeTabs extends EventEmitter {
   /** The tab the session's Chrome browser tab shows, which the agent then acts in. */
   setShownTab(sessionId, targetId) {
     if (this.owners.get(targetId) !== sessionId) return false;
-    this.shown.set(sessionId, targetId);
+    if (this.shown.get(sessionId) !== targetId) {
+      this.shown.set(sessionId, targetId);
+      // The viewer follows the shown tab, so an agent's pick of an existing tab must be heard.
+      this.emit("changed", sessionId);
+    }
     return true;
   }
 

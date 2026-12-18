@@ -86,6 +86,18 @@ describe("macChromeTabs — tabs a session opens, closes and shows", () => {
     );
   });
 
+  it("tells listeners when the shown tab changes, and only then", async () => {
+    const { tabs } = await setup();
+    const first = await tabs.ensureSessionTab("A");
+    const second = await tabs.openTab("A");
+    const changed = [];
+    tabs.on("changed", (sessionId) => changed.push(sessionId));
+    tabs.setShownTab("A", second);
+    tabs.setShownTab("A", second);
+    tabs.setShownTab("A", first);
+    assert.deepEqual(changed, ["A", "A"]);
+  });
+
   it("acts in the shown tab, else the one used last, else the first", async () => {
     const { tabs } = await setup();
     const first = await tabs.ensureSessionTab("A");
