@@ -263,6 +263,35 @@ describe(
       assert.ok(clickMs < 2000, `${clickMs} ms`);
     });
 
+    it("lets two sessions act at once without stalling each other", async () => {
+      benignPages.set("/button", {
+        body: `<button id="b" onclick="this.textContent = Number(this.textContent) + 1">0</button>`,
+      });
+      for (const sessionId of ["s1", "s2"]) {
+        // oxlint-disable-next-line no-await-in-loop -- each session's tab first
+        assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/button` }, sessionId), {
+          ok: true,
+        });
+      }
+      const timings = [];
+      const clicks = async (sessionId) => {
+        for (let round = 0; round < 6; round += 1) {
+          const startedAt = Date.now();
+          // oxlint-disable-next-line no-await-in-loop -- one session's actions run in order
+          const click = await agent(
+            "perform",
+            { action: "click", params: { selector: "#b" } },
+            sessionId,
+          );
+          assert.equal(click.ok, true, JSON.stringify(click));
+          timings.push(Date.now() - startedAt);
+        }
+      };
+      await Promise.all([clicks("s1"), clicks("s2")]);
+      console.log(`concurrent clicks: max ${Math.max(...timings)} ms, ${timings.join(", ")}`);
+      assert.ok(Math.max(...timings) < 2000, timings.join(", "));
+    });
+
     it("sizes screenshots in CSS pixels, at most 1568 on the long side", async () => {
       const shot = await agent("screenshot");
       assert.equal(shot.ok, true, JSON.stringify(shot));

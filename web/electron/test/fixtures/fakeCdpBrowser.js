@@ -370,6 +370,10 @@ class FakeCdpBrowser {
         if (params.expression === "devicePixelRatio") {
           return this.reply(id, { result: { type: "number", value: this.dpr ?? 2 } }, sessionId);
         }
+        if (params.expression === "document.visibilityState") {
+          const value = page.hidden ? "hidden" : "visible";
+          return this.reply(id, { result: { type: "string", value } }, sessionId);
+        }
         if (params.expression === "document.title") {
           return this.reply(id, { result: { type: "string", value: page.title } }, sessionId);
         }

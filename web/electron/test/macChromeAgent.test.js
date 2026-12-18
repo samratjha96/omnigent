@@ -149,14 +149,30 @@ describe("macChrome agent — actions in the session's own tabs", () => {
     assert.equal(navigations(), 1);
   });
 
-  it("brings the session's tab to the front before it acts, as a background tab is throttled", async () => {
+  it("brings the session's tab to the front only when it is hidden, as a hidden tab is throttled", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");
     await agent("s1", "navigate", { url: "https://public.example/" });
-    const sent = browsers[0].sent;
-    const activate = sent.findIndex((m) => m.method === "Target.activateTarget");
-    assert.ok(activate >= 0);
-    assert.ok(activate < sent.findIndex((m) => m.method === "Page.navigate"));
+    const [browser] = browsers;
+    const activations = () => browser.sent.filter((m) => m.method === "Target.activateTarget");
+    assert.equal(activations().length, 0, "visible: nothing to do");
+    for (const page of browser.targets.values()) page.hidden = true;
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    assert.equal(activations().length, 1);
+    const activate = browser.sent.indexOf(activations()[0]);
+    const navigate = browser.sent.findLastIndex((m) => m.method === "Page.navigate");
+    assert.ok(activate < navigate, "before it acts");
+  });
+
+  it("opens each tab in a window of its own, so sessions never hide each other's", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await allow("s2");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    await agent("s2", "navigate", { url: "https://second.example/" });
+    const created = browsers[0].sent.filter((m) => m.method === "Target.createTarget");
+    assert.ok(created.length > 0);
+    assert.ok(created.every((m) => m.params.newWindow === true));
   });
 
   it("keeps each session in its own tab", async () => {

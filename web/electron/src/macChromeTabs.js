@@ -143,7 +143,11 @@ class MacChromeTabs extends EventEmitter {
   }
 
   async create(sessionId, url) {
-    const { targetId } = await this.connection.send("Target.createTarget", { url });
+    // A window of its own, so it stays visible (unthrottled) while other sessions act in theirs.
+    const { targetId } = await this.connection.send("Target.createTarget", {
+      url,
+      newWindow: true,
+    });
     this.infos.set(targetId, { ...this.infos.get(targetId), targetId, type: PAGE, url });
     this.assign(targetId, sessionId);
     return targetId;

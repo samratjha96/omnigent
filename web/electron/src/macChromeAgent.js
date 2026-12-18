@@ -349,8 +349,15 @@ function createMacChromeAgent(
     const targetId = await tabs.agentTab(sessionId);
     const tab = await tabFor(targetId);
     tabs.markUsed(sessionId, targetId);
-    // Headless Chrome throttles a background tab: a click there takes seconds, not a fraction of one.
-    await connection.send("Target.activateTarget", { targetId }).catch(() => {});
+    // Headless Chrome throttles a hidden tab: a click there takes seconds, not a fraction of
+    // one. Each session's tabs have their own window, so only its own tab (a pop-up) can hide
+    // it, and it is brought to the front only then.
+    const visibility = await tab.contents
+      .executeJavaScript("document.visibilityState")
+      .catch(() => null);
+    if (visibility !== "visible") {
+      await connection.send("Target.activateTarget", { targetId }).catch(() => {});
+    }
     return tab;
   }
 
