@@ -112,10 +112,10 @@ async function responseVerdict(response, { hop = false, resolveProxy, resolveHos
  * for the policy, and its responses are judged by where Chrome connected for them. A new
  * worker runs only once its requests are held; one that can't be held stays paused.
  * Chrome doesn't hold the requests of a worker already running when the agent started, so
- * that one is closed (a page that needs it starts a new one, held from the start). A
- * refusal is `onRefused`, which withholds the worker's origin from the agent, and closes
- * the worker. Responses before its `Network.enable` reply go unjudged, as for a tab's
- * child worker: a paused worker answers it only once running.
+ * that one is refused at once. A refusal is `onRefused`, whose caller withholds the
+ * worker's origin from the agent and ends the worker; the next one starts paused and is
+ * held from its start. Responses before its `Network.enable` reply go unjudged, as for a
+ * tab's child worker: a paused worker answers it only once running.
  */
 async function guardBrowserWorker(
   connection,
@@ -133,9 +133,6 @@ async function guardBrowserWorker(
       onRefused(`a ${kind} this page uses ${error}`);
     } catch {
       /* a listener's own bug */
-    }
-    if (targetInfo.targetId) {
-      connection.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
     }
   };
   const judge = async (response, hop) => {

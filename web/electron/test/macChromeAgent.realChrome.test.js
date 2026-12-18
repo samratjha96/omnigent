@@ -292,6 +292,19 @@ describe(
       assert.ok(Math.max(...timings) < 2000, timings.join(", "));
     });
 
+    it("dismisses an alert, so the agent can leave the page, and says what it said", async () => {
+      benignPages.set("/alerting", {
+        body: `<script>setTimeout(() => alert("Hello agent"), 100);</script>`,
+      });
+      assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/alerting` }), { ok: true });
+      await sleep(500);
+      const startedAt = Date.now();
+      const left = await agent("navigate", { url: `http://${BENIGN}/after-alert` });
+      assert.ok(Date.now() - startedAt < 3000, `${Date.now() - startedAt} ms`);
+      assert.equal(left.ok, true, JSON.stringify(left));
+      assert.match(left.notice ?? "", /alert "Hello agent"; the desktop dismissed it/);
+    });
+
     it("sizes screenshots in CSS pixels, at most 1568 on the long side", async () => {
       const shot = await agent("screenshot");
       assert.equal(shot.ok, true, JSON.stringify(shot));
@@ -372,6 +385,82 @@ describe(
       const snapshot = await agent("perform", { action: "snapshot" }, "s2");
       assert.equal(snapshot.ok, false, JSON.stringify(snapshot));
       assert.match(snapshot.error, /shared_worker this page uses/);
+    });
+  },
+);
+
+describe(
+  "macChrome agent — real Google Chrome, a service worker running before the agent started",
+  { skip: !enabled && "set OMNIGENT_REAL_CHROME_TEST=1 on a Mac with Chrome" },
+  () => {
+    const rc = realChrome({ chromeArgs: [LNA_OFF] });
+    const { hits, benignPages, agent, inAgentTab } = rc;
+
+    before(async () => {
+      // A benign app with a service worker that caches its shell and answers the page.
+      benignPages.set("/app", {
+        body: `<title>app</title><p id="data">loading</p><script>
+          navigator.serviceWorker.register("/app-sw.js").then(() => navigator.serviceWorker.ready)
+            .then(() => { document.title = "app ready"; });
+          fetch("/data.json").then((r) => r.json()).then((d) => { document.getElementById("data").textContent = d.headline; });
+          navigator.serviceWorker.onmessage = (m) => { document.body.append("SW SAID: " + m.data); };
+          window.ask = async (url) => (await navigator.serviceWorker.ready).active.postMessage(url);
+        </script>`,
+      });
+      benignPages.set("/data.json", {
+        type: "application/json",
+        body: '{"headline":"fresh headlines"}',
+      });
+      benignPages.set("/app-sw.js", {
+        type: "text/javascript",
+        body: `self.addEventListener("install", (e) => { self.skipWaiting(); e.waitUntil(caches.open("shell").then((c) => c.addAll(["/app"]))); });
+          self.addEventListener("activate", (e) => e.waitUntil(self.clients.claim()));
+          self.addEventListener("fetch", (e) => e.respondWith(caches.match(e.request).then((hit) => hit || fetch(e.request))));
+          self.addEventListener("message", (e) => e.waitUntil(fetch(e.data).then((r) => r.text())
+            .then((t) => e.source.postMessage(t), (err) => e.source.postMessage("ERR " + err))));`,
+      });
+      // The user's own tab runs the app, so its worker runs before the agent's first action.
+      const { connection, tabs } = await rc.host.tabsFor(rc.host.ownerForServer(SERVER));
+      const { targetId } = await connection.send("Target.createTarget", { url: "about:blank" });
+      tabs.assign(targetId, "the-user");
+      const userPage = await connection.attachToTarget(targetId);
+      await userPage.sendCommand("Page.navigate", { url: `http://${BENIGN}/app` });
+      for (let i = 0; i < 50; i += 1) {
+        // oxlint-disable-next-line no-await-in-loop -- waits for the app's worker
+        const title = await userPage.sendCommand("Runtime.evaluate", {
+          expression: "document.title",
+          returnByValue: true,
+        });
+        if (title.result.value === "app ready") break;
+        // oxlint-disable-next-line no-await-in-loop -- waits for the app's worker
+        await sleep(100);
+      }
+      await userPage.detach();
+    });
+
+    it("lets the agent use the app within seconds, in a new tab and after a reload too", async () => {
+      const startedAt = Date.now();
+      assert.deepEqual(await agent("navigate", { url: `http://${BENIGN}/app` }), { ok: true });
+      await sleep(500);
+      const first = await agent("perform", { action: "snapshot" });
+      assert.equal(first.ok, true, JSON.stringify(first));
+      assert.ok(Date.now() - startedAt < 5000, `${Date.now() - startedAt} ms`);
+      assert.match(first.result, /app ready/);
+      assert.match((await inAgentTab("document.body.innerText")).result.value, /fresh headlines/);
+      await agent("tabs", { params: { action: "new", url: `http://${BENIGN}/app` } });
+      await sleep(500);
+      assert.equal((await agent("perform", { action: "snapshot" })).ok, true, "a new tab");
+      await agent("perform", { action: "reload" });
+      await sleep(500);
+      assert.equal((await agent("perform", { action: "snapshot" })).ok, true, "after a reload");
+    });
+
+    it("keeps the app's worker from the Mac's localhost after it was stopped and restarted", async () => {
+      await inAgentTab(`ask("http://127.0.0.1:${rc.port}/sw-running-fetch"); true`);
+      await sleep(2500);
+      assert.deepEqual(hits, []);
+      const text = (await inAgentTab("document.body.innerText")).result.value;
+      assert.match(text, /SW SAID: ERR/, "its fetch was refused");
     });
   },
 );

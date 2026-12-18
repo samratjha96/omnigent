@@ -511,6 +511,76 @@ describe("macChrome agent — pop-ups an agent's click opens", () => {
     assert.equal((await agent("s1", "perform", { action: "snapshot" })).ok, true);
   });
 
+  it("stops a service worker already running when the agent started, then lets its site be seen", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    const scriptURL = "https://public.example/sw.js";
+    browser.serviceWorkers.push({ versionId: "7", scriptURL, runningStatus: "running" });
+    announceWorker(browser, "RUNNING-SW", { url: scriptURL, running: true });
+    await tick();
+    await tick();
+    // Detached first: while attached, Chrome keeps it running and restarts it on that session.
+    const detach = browser.sent.findIndex(
+      (m) => m.method === "Target.detachFromTarget" && m.params.sessionId === "RUNNING-SW",
+    );
+    const stop = browser.sent.findIndex((m) => m.method === "ServiceWorker.stopWorker");
+    assert.ok(detach >= 0 && stop > detach, "detached, then stopped");
+    assert.equal(browser.sent[stop].params.versionId, "7");
+    // Its stop lands a few turns later.
+    await [1, 2, 3, 4].reduce((before) => before.then(tick), Promise.resolve());
+    assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/app" }), {
+      ok: true,
+    });
+    assert.equal(
+      (await agent("s1", "perform", { action: "snapshot" })).ok,
+      true,
+      "seen once it stopped",
+    );
+  });
+
+  it("keeps a service worker's site withheld while it won't stop", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://second.example/" });
+    const [browser] = browsers;
+    const scriptURL = "https://public.example/sw.js";
+    browser.serviceWorkers.push({
+      versionId: "8",
+      scriptURL,
+      runningStatus: "running",
+      stuck: true,
+    });
+    announceWorker(browser, "STUCK-SW", { url: scriptURL, running: true });
+    await tick();
+    await tick();
+    assert.deepEqual(await agent("s1", "navigate", { url: "https://public.example/app" }), {
+      ok: true,
+    });
+    const refused = await agent("s1", "perform", { action: "snapshot" });
+    assert.match(refused.error, /service_worker this page uses was running/);
+  });
+
+  it("dismisses a dialog the page opens, and tells the agent what it said", async () => {
+    const { agent, allow, browsers } = setup();
+    await allow("s1");
+    await agent("s1", "navigate", { url: "https://public.example/" });
+    const [browser] = browsers;
+    const [page] = [...browser.targets.values()].filter((p) => p.url === "https://public.example/");
+    browser.emitToPage(page.targetId, "Page.javascriptDialogOpening", {
+      type: "alert",
+      message: "Hi there",
+    });
+    await tick();
+    const handled = browser.sent.find((m) => m.method === "Page.handleJavaScriptDialog");
+    assert.deepEqual(handled.params, { accept: false });
+    const snapshot = await agent("s1", "perform", { action: "snapshot" });
+    assert.equal(snapshot.ok, true);
+    assert.equal(snapshot.notice, 'The page showed alert "Hi there"; the desktop dismissed it.');
+    assert.equal((await agent("s1", "perform", { action: "snapshot" })).notice, undefined, "once");
+  });
+
   it("leaves a worker paused, never running, when its hold can't be set", async () => {
     const { agent, allow, browsers } = setup();
     await allow("s1");

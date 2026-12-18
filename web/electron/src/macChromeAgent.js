@@ -12,12 +12,17 @@ const { beforeAgentDeadline } = require("./agentDeadline");
 const { buildBrowserActionScript } = require("./browserActionScript.mjs");
 const { isAgentNavigationAllowed } = require("./browserUrlPolicy");
 const { MacChromeWatch, guardBrowserWorker } = require("./macChromeWatch");
+const { withTimeout } = require("./withTimeout");
 
 const LOAD_POLL_MS = 50;
 // After an input or history step, a navigation it started has this long to begin.
 const NAVIGATION_START_MS = 150;
 const SCREENSHOT_QUALITY = 80;
 const SCREENSHOT_MAX_SIDE = 1568;
+// A service worker stops in milliseconds; one that doesn't by then stays withheld.
+const WORKER_STOP_TIMEOUT_MS = 3000;
+// A page whose script is stuck (an open alert) answers nothing; it is brought to the front.
+const VISIBILITY_TIMEOUT_MS = 300;
 const TAB_GONE_ERROR = "the tab closed before the page loaded; Chrome may have stopped";
 // Workers Chrome holds at browser level until guarded: one can outlive the tab that started it.
 const WORKER_TYPES = new Set(["service_worker", "shared_worker"]);
@@ -171,6 +176,16 @@ async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log,
   const targetId = page.targetId;
   const contents = new MacChromePageContents(page);
   const watch = new MacChromeWatch(page, { resolveHost, resolveProxy, onBlocked, log });
+  // An open dialog stops the page's script, so every action would wait out its time: each is
+  // dismissed (a "leave this page?" accepted), and the agent hears what the page showed.
+  const dialogs = [];
+  page.on("message", (_event, method, params, sessionId) => {
+    if (method !== "Page.javascriptDialogOpening" || sessionId) return;
+    void page
+      .sendCommand("Page.handleJavaScriptDialog", { accept: params.type === "beforeunload" })
+      .catch(() => {});
+    dialogs.push(`${params.type} "${String(params.message ?? "").slice(0, 200)}"`);
+  });
   try {
     // A paused pop-up runs once its requests are held; the rest waits for it to run.
     await watch.start({ paused });
@@ -198,7 +213,15 @@ async function guardAgentPage(page, { resolveHost, resolveProxy, onBlocked, log,
       return { ok: true, url: contents.getURL(), title: contents.getTitle() };
     },
   };
-  return { targetId, page, contents, watch, registry, entry: { view: { webContents: contents } } };
+  return {
+    targetId,
+    page,
+    contents,
+    watch,
+    registry,
+    dialogs,
+    entry: { view: { webContents: contents } },
+  };
 }
 
 /**
@@ -246,7 +269,7 @@ function createMacChromeAgent(
           resolveHost,
           resolveProxy,
           log,
-          onRefused: (error) => refuseWorkerOrigin(sessionId, targetInfo.url, error),
+          onRefused: (error) => refuseWorker(sessionId, targetInfo, error),
         },
       );
       return;
@@ -272,9 +295,12 @@ function createMacChromeAgent(
     }
   }
 
-  // Workers that got something the agent may not see, by session: while one lives, its
-  // origin's documents are withheld from the agent, as are those it may already have fed.
+  // Workers refused (one running before the agent's hold, or one that got something the agent
+  // may not see), by session: until it has stopped, its origin's documents are withheld from
+  // the agent, as are those it may already have fed. And the ends under way, which the
+  // agent's first action waits for.
   const refusedWorkers = new Map();
+  const ending = new Set();
 
   function originOf(url) {
     try {
@@ -284,16 +310,74 @@ function createMacChromeAgent(
     }
   }
 
-  function refuseWorkerOrigin(sessionId, workerUrl, error) {
-    const origin = originOf(workerUrl);
+  function refuseWorker(sessionId, targetInfo, error) {
+    const origin = originOf(targetInfo.url);
     if (!origin) return;
-    refusedWorkers.set(sessionId, { origin, error });
+    const serviceWorker = targetInfo.type === "service_worker";
+    // A shared worker's refusal ends with its session; a service worker's once it has stopped.
+    refusedWorkers.set(sessionId, { origin, error, untilStopped: serviceWorker });
     void Promise.allSettled([...open.values()]).then((tabsNow) => {
       for (const settled of tabsNow) {
         const tab = settled.status === "fulfilled" ? settled.value : null;
         if (tab && originOf(tab.contents.getURL()) === origin) tab.watch.taint(null, error);
       }
     });
+    const end = serviceWorker
+      ? stopServiceWorker(sessionId, targetInfo.url).then((stopped) => {
+          if (stopped) refusedWorkers.delete(sessionId);
+          else log(`Mac Chrome couldn't stop a service worker; ${origin} stays withheld`);
+        })
+      : connection.send("Target.closeTarget", { targetId: targetInfo.targetId }).catch(() => {});
+    ending.add(end);
+    void end.finally(() => ending.delete(end));
+  }
+
+  /**
+   * Stop a service worker's running versions; whether they stopped. Closing its target
+   * doesn't, and while a session is attached Chrome keeps it running and restarts it on that
+   * session unheld, so ours goes first. Its next start is paused and held.
+   */
+  async function stopServiceWorker(sessionId, scriptUrl) {
+    await connection.send("Target.detachFromTarget", { sessionId }).catch(() => {});
+    // Only a page's session has Chrome's ServiceWorker domain.
+    const { targetInfos = [] } = await connection.send("Target.getTargets").catch(() => ({}));
+    const host = targetInfos.find((info) => info.type === "page");
+    if (!host) return false;
+    let page;
+    try {
+      page = await connection.attachToTarget(host.targetId);
+    } catch {
+      return false;
+    }
+    try {
+      const running = new Set();
+      let enabled = false;
+      let settle;
+      const stopped = new Promise((resolve) => {
+        settle = resolve;
+      });
+      page.on("message", (_event, method, params) => {
+        if (method !== "ServiceWorker.workerVersionUpdated") return;
+        for (const version of params.versions ?? []) {
+          if (version.scriptURL !== scriptUrl) continue;
+          if (version.runningStatus === "stopped") {
+            running.delete(version.versionId);
+          } else if (!running.has(version.versionId)) {
+            running.add(version.versionId);
+            void page.sendCommand("ServiceWorker.stopWorker", { versionId: version.versionId });
+          }
+        }
+        if (enabled && running.size === 0) settle(true);
+      });
+      await page.sendCommand("ServiceWorker.enable");
+      enabled = true;
+      if (running.size === 0) settle(true);
+      return await withTimeout(stopped, WORKER_STOP_TIMEOUT_MS, "").catch(() => false);
+    } catch {
+      return false;
+    } finally {
+      await page.detach().catch(() => {});
+    }
   }
 
   /** Why the agent may not see the tab's page now, or null. */
@@ -308,9 +392,15 @@ function createMacChromeAgent(
   connection.on("event", (method, params, sessionId) => {
     if (sessionId) return;
     if (method === "Target.attachedToTarget") void onPageAttached(params);
-    else if (method === "Target.detachedFromTarget") refusedWorkers.delete(params.sessionId);
+    else if (
+      method === "Target.detachedFromTarget" &&
+      !refusedWorkers.get(params.sessionId)?.untilStopped
+    ) {
+      refusedWorkers.delete(params.sessionId);
+    }
   });
   // Pop-ups are held only once this is on, so no tab is used before it, and a failure is retried.
+  // Chrome announces the workers already running before it answers; they end first.
   let autoAttaching = null;
   function ready() {
     autoAttaching ??= connection
@@ -325,6 +415,7 @@ function createMacChromeAgent(
           { exclude: true },
         ],
       })
+      .then(() => Promise.allSettled([...ending]))
       .catch((error) => {
         autoAttaching = null;
         throw error;
@@ -352,9 +443,11 @@ function createMacChromeAgent(
     // Headless Chrome throttles a hidden tab: a click there takes seconds, not a fraction of
     // one. Each session's tabs have their own window, so only its own tab (a pop-up) can hide
     // it, and it is brought to the front only then.
-    const visibility = await tab.contents
-      .executeJavaScript("document.visibilityState")
-      .catch(() => null);
+    const visibility = await withTimeout(
+      tab.contents.executeJavaScript("document.visibilityState"),
+      VISIBILITY_TIMEOUT_MS,
+      "",
+    ).catch(() => null);
     if (visibility !== "visible") {
       await connection.send("Target.activateTarget", { targetId }).catch(() => {});
     }
@@ -481,41 +574,57 @@ function createMacChromeAgent(
       }
     };
 
-  return {
-    navigate: timed(async (sessionId, url, { deadlineAt }) =>
-      navigateTab(await agentTab(sessionId), url, deadlineAt),
-    ),
-    screenshot: timed(async (sessionId, { deadlineAt }) => {
-      const tab = await agentTab(sessionId);
+  async function performInTab(tab, sessionId, action, params, deadlineAt) {
+    // A history move loads another document, whose provenance the watch records as it loads.
+    if (!HISTORY_ACTIONS.has(action)) {
       const refused = pageRefusal(tab);
       if (refused) return { ok: false, error: refused };
-      return screenshot(tab, deadlineAt);
-    }),
-    perform: timed(async (sessionId, action, params, { deadlineAt }) => {
+    }
+    live(deadlineAt);
+    const agent = await performAgentBrowserAction(
+      tab.registry,
+      tab.entry,
+      sessionId,
+      action,
+      params,
+      { agentContextFor: () => ({ agentRequested: true }), deadlineAt },
+    );
+    if (agent) return agent;
+    // snapshot and the basic scripts, as browserIpc's fallback.
+    const { provenance: _provenance, ...actionParams } = params ?? {};
+    const result = await beforeAgentDeadline(
+      tab.contents.executeJavaScript(buildBrowserActionScript(action, actionParams), false),
+      deadlineAt,
+    );
+    return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
+  }
+
+  /** The result, telling the agent of any dialog the desktop dismissed in the tab meanwhile. */
+  function withDialogs(tab, result) {
+    if (tab.dialogs.length === 0) return result;
+    const shown = tab.dialogs.splice(0).join(", ");
+    return { ...result, notice: `The page showed ${shown}; the desktop dismissed it.` };
+  }
+
+  async function screenshotAction(sessionId, { deadlineAt }) {
+    const tab = await agentTab(sessionId);
+    const refused = pageRefusal(tab);
+    if (refused) return withDialogs(tab, { ok: false, error: refused });
+    return withDialogs(tab, await screenshot(tab, deadlineAt));
+  }
+
+  async function performAction(sessionId, action, params, { deadlineAt }) {
+    const tab = await agentTab(sessionId);
+    return withDialogs(tab, await performInTab(tab, sessionId, action, params, deadlineAt));
+  }
+
+  return {
+    navigate: timed(async (sessionId, url, { deadlineAt }) => {
       const tab = await agentTab(sessionId);
-      // A history move loads another document, whose provenance the watch records as it loads.
-      if (!HISTORY_ACTIONS.has(action)) {
-        const refused = pageRefusal(tab);
-        if (refused) return { ok: false, error: refused };
-      }
-      live(deadlineAt);
-      const agent = await performAgentBrowserAction(
-        tab.registry,
-        tab.entry,
-        sessionId,
-        action,
-        params,
-        { agentContextFor: () => ({ agentRequested: true }), deadlineAt },
-      );
-      if (agent) return agent;
-      // snapshot and the basic scripts, as browserIpc's fallback.
-      const { provenance: _provenance, ...actionParams } = params ?? {};
-      const result = await beforeAgentDeadline(
-        tab.contents.executeJavaScript(buildBrowserActionScript(action, actionParams), false),
-        deadlineAt,
-      );
-      return { ok: true, result: typeof result === "string" ? result : JSON.stringify(result) };
+      return withDialogs(tab, await navigateTab(tab, url, deadlineAt));
     }),
+    screenshot: timed(screenshotAction),
+    perform: timed(performAction),
     tabs: timed((sessionId, args, { deadlineAt }) => manageTabs(sessionId, args, deadlineAt)),
   };
 }

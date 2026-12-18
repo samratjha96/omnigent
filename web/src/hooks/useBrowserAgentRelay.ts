@@ -263,6 +263,7 @@ export async function runOnMacChrome(
 ): Promise<{ result: ActionResult; unavailable: boolean }> {
   let unavailable = false;
   let step = 0;
+  const notices = new Set<string>();
   const userId = getCurrentUserId() ?? "local";
   const call = async (
     request: Omit<MacChromeAgentRequest, "actionId" | "claimToken" | "userId" | "deadlineAt">,
@@ -270,6 +271,7 @@ export async function runOnMacChrome(
     step += 1;
     const answer = await mac.agent({ ...request, actionId, claimToken, userId, step, deadlineAt });
     if (answer.unavailable) unavailable = true;
+    if (answer.notice) notices.add(answer.notice);
     return answer;
   };
   try {
@@ -311,7 +313,8 @@ export async function runOnMacChrome(
             : { ok: true };
       }
     }
-    return { result, unavailable };
+    const notice = [...notices].join(" ");
+    return { result: notice ? { ...result, notice } : result, unavailable };
   } catch (e) {
     return { result: { ok: false, error: (e as Error).message }, unavailable };
   }

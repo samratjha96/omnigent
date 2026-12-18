@@ -32,6 +32,8 @@ class FakeCdpBrowser {
     this.failChildCommand = null;
     // Browser-level commands that fail once each, as a Chrome busy starting up might.
     this.failOnce = new Set();
+    // Service worker versions Chrome's ServiceWorker domain reports; `stuck` ones never stop.
+    this.serviceWorkers = [];
     this.closed = false;
     // Browser-level auto-attach: new pages start paused, attached on a session of their own.
     this.autoAttach = null;
@@ -382,6 +384,25 @@ class FakeCdpBrowser {
       case "Fetch.continueRequest":
       case "Fetch.failRequest":
         return this.decide(id, method, params, sessionId);
+      case "ServiceWorker.enable":
+        this.reply(id, {}, sessionId);
+        return this.emit({
+          method: "ServiceWorker.workerVersionUpdated",
+          params: { versions: this.serviceWorkers.map(({ stuck: _stuck, ...v }) => v) },
+          sessionId,
+        });
+      case "ServiceWorker.stopWorker": {
+        this.reply(id, {}, sessionId);
+        const version = this.serviceWorkers.find((v) => v.versionId === params.versionId);
+        if (!version || version.stuck) return undefined;
+        version.runningStatus = "stopped";
+        const { stuck: _stuck, ...reported } = version;
+        return this.emit({
+          method: "ServiceWorker.workerVersionUpdated",
+          params: { versions: [reported] },
+          sessionId,
+        });
+      }
       default:
         return this.reply(id, {}, sessionId);
     }

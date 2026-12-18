@@ -30,6 +30,8 @@ export interface MacChromeAgentResult {
   data?: Record<string, unknown>;
   /** Chrome can't run on this Mac (not installed, say): the embedded browser should. */
   unavailable?: boolean;
+  /** Something the agent should hear, such as a dialog the page showed that was dismissed. */
+  notice?: string;
 }
 
 /** Only main's own dialog (`ask`) can allow; `revoke` takes it back. */
